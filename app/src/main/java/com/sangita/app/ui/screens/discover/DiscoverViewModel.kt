@@ -8,17 +8,29 @@ import com.sangita.app.domain.model.Playlist
 import com.sangita.app.domain.model.Track
 import com.sangita.app.domain.model.path
 import com.sangita.app.domain.repository.MusicRepository
+import com.sangita.app.domain.repository.PlaylistBookmarkStatus
+import com.sangita.app.domain.search.SearchEngine
+import com.sangita.app.domain.search.SecondarySearchFields
 import com.sangita.app.player.PlaybackController
 import com.sangita.app.sync.NetworkConnectivityObserver
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.IOException
 
 data class DiscoverUiState(
@@ -29,14 +41,56 @@ data class DiscoverUiState(
     val communityPlaylists: List<Playlist> = emptyList(),
     val tracks: List<Track> = emptyList(),
     val errorMessage: String? = null,
-    val isOffline: Boolean = false
+    val isOffline: Boolean = false,
+    val userMessage: String? = null
+)
+
+data class SearchableArtist(
+    val artist: ArtistDto,
+    val normalizedName: String,
+    val nameTokens: List<String> = SearchEngine.tokenizeNormalizedText(normalizedName)
+)
+
+data class SearchablePlaylist(
+    val playlist: Playlist,
+    val normalizedTitle: String,
+    val normalizedOwner: String,
+    val normalizedDescription: String,
+    val titleTokens: List<String> = SearchEngine.tokenizeNormalizedText(normalizedTitle)
+)
+
+data class SearchableTrack(
+    val track: Track,
+    val normalizedTitle: String,
+    val normalizedArtist: String,
+    val normalizedAlbum: String,
+    val normalizedPlaylist: String,
+    val normalizedPath: String,
+    val titleTokens: List<String> = SearchEngine.tokenizeNormalizedText(normalizedTitle),
+    val artistTokens: List<String> = SearchEngine.tokenizeNormalizedText(normalizedArtist)
+)
+
+private data class RankedItem<T>(
+    val item: T,
+    val tier: Int,
+    val normalizedTitle: String,
+    val stableId: String
+)
+
+private data class FilterAndRankResult(
+    val query: String,
+    val artists: List<ArtistDto>,
+    val folderPlaylists: List<Playlist>,
+    val communityPlaylists: List<Playlist>,
+    val tracks: List<Track>
 )
 
 class DiscoverViewModel(
     val musicRepository: MusicRepository,
     val playbackController: PlaybackController,
     val userPreferences: UserPreferences? = null,
-    private val connectivityObserver: NetworkConnectivityObserver? = null
+    private val connectivityObserver: NetworkConnectivityObserver? = null,
+    private val defaultDispatcher: CoroutineDispatcher = Dispatchers.Default
 ) : ViewModel() {
 
     val serverUrl: String = userPreferences?.getServerUrl().orEmpty()
@@ -54,19 +108,43 @@ class DiscoverViewModel(
     private var rawCommunityPlaylists: List<Playlist> = emptyList()
     private var rawTracks: List<Track> = emptyList()
 
+    private var searchableArtists: List<SearchableArtist> = emptyList()
+    private var searchableFolderPlaylists: List<SearchablePlaylist> = emptyList()
+    private var searchableCommunityPlaylists: List<SearchablePlaylist> = emptyList()
+    private var searchableTracks: List<SearchableTrack> = emptyList()
+
+    private val searchQueryFlow = MutableStateFlow("")
+
     init {
         observeTracks()
+        observeSearch()
         refresh()
     }
 
     private fun observeTracks() {
-        viewModelScope.launch {
+        viewModelScope.launch(defaultDispatcher) {
             try {
-                musicRepository.observeAllTracks().collect { allTracks ->
+                musicRepository.observeCatalogTracks().collect { allTracks ->
                     rawTracks = allTracks
-                    if (_uiState.value.searchQuery.isNotBlank()) {
+                    searchableTracks = allTracks.map {
+                        SearchableTrack(
+                            track = it,
+                            normalizedTitle = SearchEngine.normalizeSearchText(it.title),
+                            normalizedArtist = SearchEngine.normalizeSearchText(it.artist),
+                            normalizedAlbum = SearchEngine.normalizeSearchText(it.album),
+                            normalizedPlaylist = SearchEngine.normalizeSearchText(it.playlist),
+                            normalizedPath = SearchEngine.normalizeSearchText(it.path)
+                        )
+                    }
+                    val currentQuery = _uiState.value.searchQuery
+                    if (currentQuery.isNotBlank()) {
+                        val filtered = performFilterAndRank(currentQuery)
                         _uiState.update { current ->
-                            current.copy(tracks = filterTracks(rawTracks, current.searchQuery))
+                            if (current.searchQuery == currentQuery) {
+                                current.copy(tracks = filtered.tracks)
+                            } else {
+                                current
+                            }
                         }
                     }
                 }
@@ -77,28 +155,82 @@ class DiscoverViewModel(
         }
     }
 
-    fun toggleSavePlaylist(playlist: Playlist) {
-        viewModelScope.launch {
-            val targetId = playlist.serverId ?: playlist.id
-            val isSaved = savedPlaylistIds.value.contains(targetId) || playlist.isSaved
-            if (isSaved) {
-                musicRepository.removePlaylistFromLibrary(targetId)
-            } else {
-                musicRepository.savePlaylistToLibrary(targetId)
-            }
+    @OptIn(FlowPreview::class, ExperimentalCoroutinesApi::class)
+    private fun observeSearch() {
+        viewModelScope.launch(defaultDispatcher) {
+            searchQueryFlow
+                .debounce(100)
+                .flatMapLatest { query ->
+                    flow {
+                        emit(performFilterAndRank(query))
+                    }.flowOn(defaultDispatcher)
+                }
+                .collect { result ->
+                    _uiState.update { current ->
+                        if (current.searchQuery == result.query) {
+                            current.copy(
+                                artists = result.artists,
+                                folderPlaylists = result.folderPlaylists,
+                                communityPlaylists = result.communityPlaylists,
+                                tracks = result.tracks
+                            )
+                        } else {
+                            current
+                        }
+                    }
+                }
         }
     }
 
-    fun onSearchQueryChange(query: String) {
-        _uiState.update { current ->
-            current.copy(
-                searchQuery = query,
-                artists = filterArtists(rawArtists, query),
-                folderPlaylists = filterPlaylists(rawFolderPlaylists, query),
-                communityPlaylists = filterCommunityPlaylists(rawCommunityPlaylists, query),
-                tracks = if (query.isNotBlank()) filterTracks(rawTracks, query) else emptyList()
-            )
+    fun toggleSavePlaylist(playlist: Playlist) {
+        val sessionAccountKey = userPreferences?.getAccountKey()
+        val sessionToken = userPreferences?.getToken()
+        viewModelScope.launch {
+            val targetId = playlist.serverId ?: playlist.id
+            val displayTitle = playlist.title.ifBlank { playlist.name }.ifBlank { targetId }
+            val isSaved = savedPlaylistIds.value.contains(targetId) || playlist.isSaved
+            val result = if (isSaved) {
+                musicRepository.removePlaylistFromLibraryStatus(targetId)
+            } else {
+                musicRepository.savePlaylistToLibraryStatus(targetId)
+            }
+            if (userPreferences != null &&
+                (userPreferences.getAccountKey() != sessionAccountKey ||
+                    userPreferences.getToken() != sessionToken)
+            ) {
+                return@launch
+            }
+            val message = if (result.isSuccess) {
+                val status = result.getOrNull() ?: PlaylistBookmarkStatus.CONFIRMED
+                if (isSaved) {
+                    when (status) {
+                        PlaylistBookmarkStatus.CONFIRMED -> "Removed \"$displayTitle\" from your library"
+                        PlaylistBookmarkStatus.PENDING_SYNC -> "Removed \"$displayTitle\" locally (pending sync)"
+                    }
+                } else {
+                    when (status) {
+                        PlaylistBookmarkStatus.CONFIRMED -> "Saved \"$displayTitle\" to your library"
+                        PlaylistBookmarkStatus.PENDING_SYNC -> "Saved \"$displayTitle\" locally (pending sync)"
+                    }
+                }
+            } else {
+                result.exceptionOrNull()?.message ?: if (isSaved) {
+                    "Failed to remove from library"
+                } else {
+                    "Failed to save to library"
+                }
+            }
+            _uiState.update { it.copy(userMessage = message) }
         }
+    }
+
+    fun clearUserMessage() {
+        _uiState.update { it.copy(userMessage = null) }
+    }
+
+    fun onSearchQueryChange(query: String) {
+        _uiState.update { it.copy(searchQuery = query) }
+        searchQueryFlow.value = query
     }
 
     fun refresh() {
@@ -107,6 +239,13 @@ class DiscoverViewModel(
             _uiState.update { it.copy(isLoading = true, errorMessage = null, isOffline = offline) }
 
             try {
+                // 0. Refresh account-scoped catalog tracks for Discover song search
+                try {
+                    musicRepository.refreshCatalogTracks()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {}
+
                 // 1. Fetch Artists
                 val artistsRes = musicRepository.getArtistsList()
                 val loadedArtists = if (artistsRes.isSuccess) {
@@ -159,10 +298,6 @@ class DiscoverViewModel(
                     }
                 }
 
-                rawArtists = loadedArtists
-                rawFolderPlaylists = loadedFolders
-                rawCommunityPlaylists = communityWithCovers
-
                 val hasFailure = artistsRes.isFailure && foldersRes.isFailure && communityRes.isFailure
                 val isEmptyResult = loadedArtists.isEmpty() && loadedFolders.isEmpty() && loadedCommunity.isEmpty()
                 val isNetworkIssue = offline || hasFailure
@@ -173,17 +308,63 @@ class DiscoverViewModel(
                         ?: "Failed to load discovery content"
                 } else null
 
-                val currentQuery = _uiState.value.searchQuery
-                _uiState.update {
-                    it.copy(
-                        isLoading = false,
-                        artists = filterArtists(rawArtists, currentQuery),
-                        folderPlaylists = filterPlaylists(rawFolderPlaylists, currentQuery),
-                        communityPlaylists = filterCommunityPlaylists(rawCommunityPlaylists, currentQuery),
-                        tracks = if (currentQuery.isNotBlank()) filterTracks(rawTracks, currentQuery) else emptyList(),
-                        errorMessage = errorMsg,
-                        isOffline = isNetworkIssue && isEmptyResult
-                    )
+                var computedForQuery = _uiState.value.searchQuery
+                var filtered = withContext(defaultDispatcher) {
+                    rawArtists = loadedArtists
+                    rawFolderPlaylists = loadedFolders
+                    rawCommunityPlaylists = communityWithCovers
+
+                    // Precompute normalized searchable records
+                    searchableArtists = loadedArtists.map {
+                        SearchableArtist(it, SearchEngine.normalizeSearchText(it.name))
+                    }
+                    searchableFolderPlaylists = loadedFolders.map {
+                        SearchablePlaylist(
+                            it,
+                            SearchEngine.normalizeSearchText(it.title),
+                            SearchEngine.normalizeSearchText(it.owner),
+                            SearchEngine.normalizeSearchText(it.description)
+                        )
+                    }
+                    searchableCommunityPlaylists = communityWithCovers.map {
+                        SearchablePlaylist(
+                            it,
+                            SearchEngine.normalizeSearchText(it.title),
+                            SearchEngine.normalizeSearchText(it.owner),
+                            SearchEngine.normalizeSearchText(it.description)
+                        )
+                    }
+
+                    performFilterAndRank(computedForQuery)
+                }
+
+                while (true) {
+                    val latestQuery = _uiState.value.searchQuery
+                    if (latestQuery != computedForQuery) {
+                        computedForQuery = latestQuery
+                        filtered = withContext(defaultDispatcher) {
+                            performFilterAndRank(computedForQuery)
+                        }
+                    }
+                    var committed = false
+                    _uiState.update { current ->
+                        if (current.searchQuery == computedForQuery) {
+                            committed = true
+                            current.copy(
+                                isLoading = false,
+                                artists = filtered.artists,
+                                folderPlaylists = filtered.folderPlaylists,
+                                communityPlaylists = filtered.communityPlaylists,
+                                tracks = filtered.tracks,
+                                errorMessage = errorMsg,
+                                isOffline = isNetworkIssue && isEmptyResult
+                            )
+                        } else {
+                            committed = false
+                            current
+                        }
+                    }
+                    if (committed) break
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -198,6 +379,114 @@ class DiscoverViewModel(
                 }
             }
         }
+    }
+
+    private fun performFilterAndRank(query: String): FilterAndRankResult {
+        if (query.isBlank()) {
+            return FilterAndRankResult(
+                query = query,
+                artists = rawArtists,
+                folderPlaylists = rawFolderPlaylists,
+                communityPlaylists = rawCommunityPlaylists,
+                tracks = emptyList()
+            )
+        }
+
+        val normQ = SearchEngine.normalizeSearchText(query)
+        val qTokens = SearchEngine.tokenizeNormalizedText(normQ)
+
+        // Filter & rank Artists
+        val rankedArtists = searchableArtists.mapNotNull { sa ->
+            val rank = SearchEngine.rankMatchNormalized(
+                normQuery = normQ,
+                queryTokens = qTokens,
+                normPrimary = sa.normalizedName,
+                primaryTokens = sa.nameTokens
+            )
+            if (rank != null) {
+                RankedItem(sa.artist, rank.tier, sa.normalizedName, sa.artist.id)
+            } else null
+        }.sortedWith { a, b ->
+            SearchEngine.compareSearchResults(
+                a.tier, a.normalizedTitle, a.stableId,
+                b.tier, b.normalizedTitle, b.stableId,
+                normQ
+            )
+        }.map { it.item }
+
+        // Filter & rank Folder Playlists
+        val rankedFolders = searchableFolderPlaylists.mapNotNull { sp ->
+            val rank = SearchEngine.rankMatchNormalized(
+                normQuery = normQ,
+                queryTokens = qTokens,
+                normPrimary = sp.normalizedTitle,
+                primaryTokens = sp.titleTokens,
+                otherNormalizedFields = listOf(sp.normalizedDescription)
+            )
+            if (rank != null) {
+                RankedItem(sp.playlist, rank.tier, sp.normalizedTitle, sp.playlist.id)
+            } else null
+        }.sortedWith { a, b ->
+            SearchEngine.compareSearchResults(
+                a.tier, a.normalizedTitle, a.stableId,
+                b.tier, b.normalizedTitle, b.stableId,
+                normQ
+            )
+        }.map { it.item }
+
+        // Filter & rank Community Playlists
+        val rankedCommunity = searchableCommunityPlaylists.mapNotNull { sp ->
+            val rank = SearchEngine.rankMatchNormalized(
+                normQuery = normQ,
+                queryTokens = qTokens,
+                normPrimary = sp.normalizedTitle,
+                primaryTokens = sp.titleTokens,
+                otherNormalizedFields = listOf(sp.normalizedOwner, sp.normalizedDescription)
+            )
+            if (rank != null) {
+                RankedItem(sp.playlist, rank.tier, sp.normalizedTitle, sp.playlist.id)
+            } else null
+        }.sortedWith { a, b ->
+            SearchEngine.compareSearchResults(
+                a.tier, a.normalizedTitle, a.stableId,
+                b.tier, b.normalizedTitle, b.stableId,
+                normQ
+            )
+        }.map { it.item }
+
+        // Filter & rank Tracks (deduplicated by stable path/ID)
+        val seenPaths = HashSet<String>()
+        val rankedTracks = searchableTracks.mapNotNull { st ->
+            val trackId = st.track.path
+            if (seenPaths.contains(trackId)) return@mapNotNull null
+            val rank = SearchEngine.rankMatchNormalized(
+                normQuery = normQ,
+                queryTokens = qTokens,
+                normPrimary = st.normalizedTitle,
+                primaryTokens = st.titleTokens,
+                normArtist = st.normalizedArtist,
+                artistTokens = st.artistTokens,
+                otherNormalizedFields = listOf(st.normalizedAlbum, st.normalizedPlaylist, st.normalizedPath)
+            )
+            if (rank != null) {
+                seenPaths.add(trackId)
+                RankedItem(st.track, rank.tier, st.normalizedTitle, trackId)
+            } else null
+        }.sortedWith { a, b ->
+            SearchEngine.compareSearchResults(
+                a.tier, a.normalizedTitle, a.stableId,
+                b.tier, b.normalizedTitle, b.stableId,
+                normQ
+            )
+        }.map { it.item }
+
+        return FilterAndRankResult(
+            query = query,
+            artists = rankedArtists,
+            folderPlaylists = rankedFolders,
+            communityPlaylists = rankedCommunity,
+            tracks = rankedTracks
+        )
     }
 
     fun playTrack(track: Track) {
@@ -249,114 +538,8 @@ class DiscoverViewModel(
             }
         }
     }
-
-    private fun filterArtists(list: List<ArtistDto>, query: String): List<ArtistDto> {
-        if (query.isBlank()) return list
-        return list.filter { artist ->
-            matchIndividualLetters(query, artist.name)
-        }
-    }
-
-    private fun filterPlaylists(list: List<Playlist>, query: String): List<Playlist> {
-        if (query.isBlank()) return list
-        return list.filter { playlist ->
-            matchIndividualLetters(query, playlist.title, playlist.description)
-        }
-    }
-
-    private fun filterCommunityPlaylists(list: List<Playlist>, query: String): List<Playlist> {
-        if (query.isBlank()) return list
-        return list.filter { playlist ->
-            matchIndividualLetters(query, playlist.title, playlist.owner, playlist.description)
-        }
-    }
-
-    private fun filterTracks(list: List<Track>, query: String): List<Track> {
-        if (query.isBlank()) return emptyList()
-        return list.filter { track ->
-            matchIndividualLetters(query, track.title, track.artist, track.album, track.path)
-        }
-    }
 }
 
 fun matchIndividualLetters(query: String, vararg fields: String?): Boolean {
-    if (query.isBlank()) return true
-    val validFields = fields.filterNotNull()
-    if (validFields.isEmpty()) return false
-
-    val q = query.trim().lowercase()
-    if (q.isEmpty()) return true
-
-    val targets = validFields.map { it.lowercase() }
-
-    // a) Exact substring match: any field contains query
-    if (targets.any { it.contains(q) }) {
-        return true
-    }
-
-    // b) Sequential subsequence match: characters in query appear in field in sequential order
-    if (targets.any { isSubsequence(q, it) }) {
-        return true
-    }
-
-    // c) Individual letter multiset match: every non-whitespace character in the query exists in the target string(s)
-    if (targets.any { isMultisetMatch(q, it) }) {
-        return true
-    }
-
-    // d) Token matching: if query has multiple words, all words match across fields
-    val rawTokens = q.split("\\s+".toRegex()).filter { it.isNotEmpty() }
-    val tokens = rawTokens.filter { token -> token.any { it.isLetterOrDigit() } }.ifEmpty { rawTokens }
-    if (tokens.size == 1 && tokens[0] != q) {
-        val single = tokens[0]
-        return targets.any { field ->
-            field.contains(single) || isSubsequence(single, field) || isMultisetMatch(single, field)
-        }
-    }
-    if (tokens.size > 1) {
-        return tokens.all { token ->
-            targets.any { field ->
-                field.contains(token) || isSubsequence(token, field) || isMultisetMatch(token, field)
-            }
-        }
-    }
-
-    return false
-}
-
-private fun isSubsequence(pattern: String, text: String): Boolean {
-    val cleanPattern = pattern.filter { !it.isWhitespace() }
-    if (cleanPattern.isEmpty()) return true
-    var patternIdx = 0
-    for (ch in text) {
-        if (ch == cleanPattern[patternIdx]) {
-            patternIdx++
-            if (patternIdx == cleanPattern.length) return true
-        }
-    }
-    return false
-}
-
-private fun isMultisetMatch(pattern: String, target: String): Boolean {
-    val patternChars = pattern.filter { !it.isWhitespace() }
-    if (patternChars.isEmpty()) return true
-
-    val patternCounts = HashMap<Char, Int>()
-    for (ch in patternChars) {
-        patternCounts[ch] = (patternCounts[ch] ?: 0) + 1
-    }
-
-    val targetCounts = HashMap<Char, Int>()
-    for (ch in target) {
-        if (!ch.isWhitespace()) {
-            targetCounts[ch] = (targetCounts[ch] ?: 0) + 1
-        }
-    }
-
-    for ((ch, count) in patternCounts) {
-        if ((targetCounts[ch] ?: 0) < count) {
-            return false
-        }
-    }
-    return true
+    return SearchEngine.matchIndividualLetters(query, *fields)
 }

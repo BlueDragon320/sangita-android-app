@@ -512,8 +512,9 @@ class EmptyLibraryTest {
         coEvery { apiService.removePlaylistFromLibrary(playlistId) } throws IOException("Network unreachable")
 
         val result = repository.removePlaylistFromLibrary(playlistId)
-        assertTrue(result.isFailure)
-        assertTrue("Preference must revert to true when network call fails", userPreferences.isPlaylistSaved(playlistId))
+        assertTrue("Offline remove must succeed by staging to sync queue", result.isSuccess)
+        assertFalse("Preference reflects pending unsaved state when staged offline", userPreferences.isPlaylistSaved(playlistId))
+        coVerify(atLeast = 1) { syncQueueDao.enqueueAction(match { it.actionType == SyncActionType.REMOVE_SAVED_PLAYLIST }) }
     }
 
     // =========================================================================

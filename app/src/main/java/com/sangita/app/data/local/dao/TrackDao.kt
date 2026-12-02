@@ -5,6 +5,7 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Update
+import com.sangita.app.data.local.entity.CatalogTrackEntity
 import com.sangita.app.data.local.entity.TrackEntity
 import com.sangita.app.domain.model.DownloadStatus
 import kotlinx.coroutines.flow.Flow
@@ -13,6 +14,15 @@ import kotlinx.coroutines.flow.Flow
 interface TrackDao {
     @Query("SELECT * FROM tracks")
     fun observeAllTracks(): Flow<List<TrackEntity>>
+
+    @Query("SELECT * FROM catalog_tracks WHERE account_key = :accountKey ORDER BY title ASC")
+    fun observeCatalogTracksForAccount(accountKey: String): Flow<List<CatalogTrackEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertOrReplaceCatalogTracks(tracks: List<CatalogTrackEntity>)
+
+    @Query("DELETE FROM catalog_tracks WHERE account_key = :accountKey")
+    suspend fun clearCatalogTracksForAccount(accountKey: String)
 
     @Query("SELECT * FROM tracks WHERE playlist_name = :playlist ORDER BY title ASC")
     fun observeTracksByPlaylist(playlist: String): Flow<List<TrackEntity>>

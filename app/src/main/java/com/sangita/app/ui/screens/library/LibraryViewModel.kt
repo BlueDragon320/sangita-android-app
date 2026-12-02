@@ -11,20 +11,29 @@ import com.sangita.app.domain.model.Playlist
 import com.sangita.app.domain.model.Track
 import com.sangita.app.domain.repository.MusicRepository
 import com.sangita.app.domain.repository.SyncRepository
+import com.sangita.app.domain.search.SearchEngine
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.FlowPreview
 import com.sangita.app.sync.IncompleteSyncException
 import com.sangita.app.download.SangitaDownloadManager
 import com.sangita.app.player.PlaybackController
 import com.sangita.app.sync.DeviceSyncManager
 import com.sangita.app.sync.SyncedDevice
+import com.sangita.app.sync.TransferFailureState
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -48,6 +57,38 @@ data class LibraryUiState(
     val username: String = ""
 )
 
+private data class LibraryRankedItem<T>(
+    val item: T,
+    val tier: Int,
+    val normalizedTitle: String,
+    val stableId: String
+)
+
+private data class LibrarySearchablePlaylist(
+    val playlist: Playlist,
+    val normalizedTitle: String,
+    val normalizedOwner: String,
+    val normalizedDescription: String,
+    val titleTokens: List<String> = SearchEngine.tokenizeNormalizedText(normalizedTitle)
+)
+
+private data class LibrarySearchableTrack(
+    val track: Track,
+    val normalizedTitle: String,
+    val normalizedArtist: String,
+    val normalizedAlbum: String,
+    val normalizedFolder: String,
+    val normalizedPath: String,
+    val titleTokens: List<String> = SearchEngine.tokenizeNormalizedText(normalizedTitle),
+    val artistTokens: List<String> = SearchEngine.tokenizeNormalizedText(normalizedArtist)
+)
+
+private data class LibrarySearchableArtist(
+    val artist: ArtistDto,
+    val normalizedName: String,
+    val nameTokens: List<String> = SearchEngine.tokenizeNormalizedText(normalizedName)
+)
+
 class LibraryViewModel(
     private val musicRepository: MusicRepository,
     private val syncRepository: SyncRepository,
@@ -58,7 +99,8 @@ class LibraryViewModel(
     val deviceSyncManager: DeviceSyncManager? = null,
     private val connectivityObserver: com.sangita.app.sync.NetworkConnectivityObserver,
     private val playlistDao: PlaylistDao? = null,
-    private val trackDao: TrackDao? = null
+    private val trackDao: TrackDao? = null,
+    private val defaultDispatcher: CoroutineDispatcher = Dispatchers.Default
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(
@@ -88,19 +130,75 @@ class LibraryViewModel(
     val devices: StateFlow<List<SyncedDevice>> = deviceSyncManager?.devices
         ?: MutableStateFlow(emptyList())
 
+    val transferFailure: StateFlow<TransferFailureState?> = deviceSyncManager?.transferFailure
+        ?: MutableStateFlow(null)
+
+    fun clearTransferFailure() {
+        deviceSyncManager?.clearTransferFailure()
+    }
+
     val username: String
         get() = userPreferences.getUsername()?.takeIf { it.isNotBlank() } ?: "Blue Dragon"
     val userInitial: Char
         get() = username.firstOrNull()?.uppercaseChar() ?: 'B'
 
-    val libraryPlaylists: StateFlow<List<Playlist>> = combine(
+    @OptIn(FlowPreview::class)
+    private val debouncedQueryFlow: Flow<String> = _uiState
+        .map { it.searchQuery.trim() }
+        .distinctUntilChanged()
+        .debounce { query -> if (query.isBlank()) 0L else 100L }
+
+    private fun List<Track>.toSearchableTracks(): List<LibrarySearchableTrack> = map { track ->
+        LibrarySearchableTrack(
+            track = track,
+            normalizedTitle = SearchEngine.normalizeSearchText(track.title),
+            normalizedArtist = SearchEngine.normalizeSearchText(track.artist),
+            normalizedAlbum = SearchEngine.normalizeSearchText(track.album),
+            normalizedFolder = SearchEngine.normalizeSearchText(track.playlist),
+            normalizedPath = SearchEngine.normalizeSearchText(track.id)
+        )
+    }
+
+    private fun filterAndRankTracks(
+        searchable: List<LibrarySearchableTrack>,
+        query: String
+    ): List<Track> {
+        if (query.isBlank()) return searchable.map { it.track }
+        val normQ = SearchEngine.normalizeSearchText(query)
+        val qTokens = SearchEngine.tokenizeNormalizedText(normQ)
+        return searchable.mapNotNull { st ->
+            val rank = SearchEngine.rankMatchNormalized(
+                normQuery = normQ,
+                queryTokens = qTokens,
+                normPrimary = st.normalizedTitle,
+                primaryTokens = st.titleTokens,
+                normArtist = st.normalizedArtist,
+                artistTokens = st.artistTokens,
+                otherNormalizedFields = listOf(st.normalizedAlbum, st.normalizedFolder, st.normalizedPath)
+            )
+            if (rank != null) {
+                LibraryRankedItem(
+                    item = st.track,
+                    tier = rank.tier,
+                    normalizedTitle = st.normalizedTitle,
+                    stableId = st.track.id
+                )
+            } else null
+        }.sortedWith { a, b ->
+            SearchEngine.compareSearchResults(
+                a.tier, a.normalizedTitle, a.stableId,
+                b.tier, b.normalizedTitle, b.stableId,
+                normQ
+            )
+        }.map { it.item }
+    }
+
+    private val searchableLibraryPlaylistsFlow: Flow<List<LibrarySearchablePlaylist>> = combine(
         musicRepository.observePlaylists(),
         musicRepository.observeDownloadedTracks(),
         userPreferences.observeSavedPlaylistIds(),
-        isOnline,
-        _uiState
-    ) { allPlaylists, downloadedTracks, savedIds, online, state ->
-        val query = state.searchQuery.trim()
+        isOnline
+    ) { allPlaylists, downloadedTracks, savedIds, online ->
         val currentUsername = userPreferences.getUsername()
 
         // Filter: user's own playlists, Favorites, and explicitly saved/added playlists
@@ -141,31 +239,119 @@ class LibraryViewModel(
             offlineList
         }
 
-        if (query.isBlank()) {
-            basePlaylists
-        } else {
-            basePlaylists.filter { it.name.contains(query, ignoreCase = true) }
+        basePlaylists.map { pl ->
+            val title = pl.title.ifBlank { pl.name }
+            LibrarySearchablePlaylist(
+                playlist = pl,
+                normalizedTitle = SearchEngine.normalizeSearchText(title),
+                normalizedOwner = SearchEngine.normalizeSearchText(pl.owner),
+                normalizedDescription = SearchEngine.normalizeSearchText(pl.description)
+            )
         }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    }.flowOn(defaultDispatcher)
+
+    val libraryPlaylists: StateFlow<List<Playlist>> = combine(
+        searchableLibraryPlaylistsFlow,
+        debouncedQueryFlow
+    ) { searchable, query ->
+        if (query.isBlank()) {
+            searchable.map { it.playlist }
+        } else {
+            val normQ = SearchEngine.normalizeSearchText(query)
+            val qTokens = SearchEngine.tokenizeNormalizedText(normQ)
+            searchable.mapNotNull { sp ->
+                val rank = SearchEngine.rankMatchNormalized(
+                    normQuery = normQ,
+                    queryTokens = qTokens,
+                    normPrimary = sp.normalizedTitle,
+                    primaryTokens = sp.titleTokens,
+                    otherNormalizedFields = listOf(sp.normalizedDescription, sp.normalizedOwner)
+                )
+                if (rank != null) {
+                    LibraryRankedItem(
+                        item = sp.playlist,
+                        tier = rank.tier,
+                        normalizedTitle = sp.normalizedTitle,
+                        stableId = sp.playlist.id.ifBlank { sp.playlist.name }
+                    )
+                } else null
+            }.sortedWith { a, b ->
+                SearchEngine.compareSearchResults(
+                    a.tier, a.normalizedTitle, a.stableId,
+                    b.tier, b.normalizedTitle, b.stableId,
+                    normQ
+                )
+            }.map { it.item }
+        }
+    }.flowOn(defaultDispatcher)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val playlists: StateFlow<List<Playlist>> = libraryPlaylists
     val filteredPlaylists: StateFlow<List<Playlist>> = libraryPlaylists
 
-    val librarySongs: StateFlow<List<Track>> = combine(
-        musicRepository.observeSavedTracks(), musicRepository.observeDownloadedTracks(), isOnline, _uiState
-    ) { saved, downloads, online, state ->
+    private val searchableLibrarySongsFlow: Flow<List<LibrarySearchableTrack>> = combine(
+        musicRepository.observeSavedTracks(),
+        musicRepository.observeDownloadedTracks(),
+        isOnline
+    ) { saved, downloads, online ->
         val downloadedById = downloads.associateBy { it.id }
         val visible = if (online) saved else saved.mapNotNull { downloadedById[it.id] }
-        val query = state.searchQuery.trim()
-        visible.filter { query.isBlank() || it.title.contains(query, true) || it.artist.contains(query, true) }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        visible.toSearchableTracks()
+    }.flowOn(defaultDispatcher)
+
+    val librarySongs: StateFlow<List<Track>> = combine(
+        searchableLibrarySongsFlow,
+        debouncedQueryFlow
+    ) { searchable, query ->
+        filterAndRankTracks(searchable, query)
+    }.flowOn(defaultDispatcher)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val searchableLibraryArtistsFlow: Flow<List<LibrarySearchableArtist>> = musicRepository
+        .observeSavedArtists()
+        .map { artists ->
+            artists.sortedBy { it.name.lowercase() }.map { artist ->
+                LibrarySearchableArtist(
+                    artist = artist,
+                    normalizedName = SearchEngine.normalizeSearchText(artist.name)
+                )
+            }
+        }.flowOn(defaultDispatcher)
 
     val libraryArtists: StateFlow<List<ArtistDto>> = combine(
-        musicRepository.observeSavedArtists(), _uiState
-    ) { artists, state ->
-        val query = state.searchQuery.trim()
-        artists.filter { query.isBlank() || it.name.contains(query, true) }.sortedBy { it.name.lowercase() }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        searchableLibraryArtistsFlow,
+        debouncedQueryFlow
+    ) { searchable, query ->
+        if (query.isBlank()) {
+            searchable.map { it.artist }
+        } else {
+            val normQ = SearchEngine.normalizeSearchText(query)
+            val qTokens = SearchEngine.tokenizeNormalizedText(normQ)
+            searchable.mapNotNull { sa ->
+                val rank = SearchEngine.rankMatchNormalized(
+                    normQuery = normQ,
+                    queryTokens = qTokens,
+                    normPrimary = sa.normalizedName,
+                    primaryTokens = sa.nameTokens
+                )
+                if (rank != null) {
+                    LibraryRankedItem(
+                        item = sa.artist,
+                        tier = rank.tier,
+                        normalizedTitle = sa.normalizedName,
+                        stableId = sa.artist.id
+                    )
+                } else null
+            }.sortedWith { a, b ->
+                SearchEngine.compareSearchResults(
+                    a.tier, a.normalizedTitle, a.stableId,
+                    b.tier, b.normalizedTitle, b.stableId,
+                    normQ
+                )
+            }.map { it.item }
+        }
+    }.flowOn(defaultDispatcher)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     init {
         viewModelScope.launch { musicRepository.getSavedArtists(); musicRepository.getSavedTracks() }
@@ -179,26 +365,21 @@ class LibraryViewModel(
         viewModelScope.launch { onResult(musicRepository.removeArtist(id).isSuccess) }
     }
 
-    val downloadedTracks: StateFlow<List<Track>> = combine(
-        musicRepository.observeDownloadedTracks(),
-        _uiState
-    ) { tracks, state ->
-        val query = state.searchQuery.trim()
-        if (query.isBlank()) {
-            tracks
-        } else {
-            tracks.filter { track ->
-                track.title.contains(query, ignoreCase = true) ||
-                track.artist.contains(query, ignoreCase = true) ||
-                track.album.contains(query, ignoreCase = true)
-            }
-        }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    private val searchableDownloadedTracksFlow: Flow<List<LibrarySearchableTrack>> = musicRepository
+        .observeDownloadedTracks()
+        .map { tracks -> tracks.toSearchableTracks() }
+        .flowOn(defaultDispatcher)
 
-    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    val filteredTracks: StateFlow<List<Track>> = _uiState
-        .map { it.searchQuery.trim() }
-        .distinctUntilChanged()
+    val downloadedTracks: StateFlow<List<Track>> = combine(
+        searchableDownloadedTracksFlow,
+        debouncedQueryFlow
+    ) { searchable, query ->
+        filterAndRankTracks(searchable, query)
+    }.flowOn(defaultDispatcher)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val filteredTracks: StateFlow<List<Track>> = debouncedQueryFlow
         .flatMapLatest { query ->
             if (query.isBlank()) {
                 flowOf(emptyList())
@@ -207,15 +388,12 @@ class LibraryViewModel(
                     if (online) musicRepository.observeAllTracks()
                     else musicRepository.observeDownloadedTracks()
                 }.map { tracks ->
-                    tracks.filter { track ->
-                        track.title.contains(query, ignoreCase = true) ||
-                        track.artist.contains(query, ignoreCase = true) ||
-                        track.album.contains(query, ignoreCase = true) ||
-                        track.playlist.contains(query, ignoreCase = true)
-                    }
+                    filterAndRankTracks(tracks.toSearchableTracks(), query)
                 }
             }
-        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        }
+        .flowOn(defaultDispatcher)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     fun updateSearchQuery(query: String) {
         _uiState.update { it.copy(searchQuery = query) }

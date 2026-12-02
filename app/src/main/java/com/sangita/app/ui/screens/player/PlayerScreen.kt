@@ -109,7 +109,14 @@ fun PlayerScreen(
 ) {
     val state by viewModel.playbackState.collectAsState()
     val devices by viewModel.devices.collectAsState()
+    val transferFailure by viewModel.transferFailure.collectAsState()
     var showDevicesSheet by remember { mutableStateOf(false) }
+
+    LaunchedEffect(transferFailure) {
+        if (transferFailure != null) {
+            showDevicesSheet = true
+        }
+    }
     val track = state.currentTrack
     if (track == null) {
         val colors = SangitaThemeColors.current
@@ -890,8 +897,12 @@ fun PlayerScreen(
                 viewModel.transferPlayback(targetId)
                 showDevicesSheet = false
             },
-            onDismiss = { showDevicesSheet = false },
-            onRefresh = viewModel::refreshDevices
+            onDismiss = {
+                viewModel.deviceSyncManager?.clearTransferFailure()
+                showDevicesSheet = false
+            },
+            onRefresh = viewModel::refreshDevices,
+            transferFailure = transferFailure
         )
     }
 }

@@ -8,11 +8,13 @@ import com.sangita.app.domain.model.PlaylistKind
 import com.sangita.app.domain.model.PlaylistSyncState
 import com.sangita.app.domain.model.Track
 import com.sangita.app.domain.repository.MusicRepository
+import com.sangita.app.domain.repository.PlaylistBookmarkStatus
 import com.sangita.app.download.SangitaDownloadManager
 import com.sangita.app.player.PlaybackController
 import com.sangita.app.sync.DeviceSyncManager
 import com.sangita.app.sync.NetworkConnectivityObserver
 import com.sangita.app.sync.SyncedDevice
+import com.sangita.app.sync.TransferFailureState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -64,6 +66,13 @@ class PlaylistViewModel(
 
     val devices: StateFlow<List<SyncedDevice>> = deviceSyncManager?.devices
         ?: MutableStateFlow(emptyList())
+
+    val transferFailure: StateFlow<TransferFailureState?> = deviceSyncManager?.transferFailure
+        ?: MutableStateFlow(null)
+
+    fun clearTransferFailure() {
+        deviceSyncManager?.clearTransferFailure()
+    }
 
     private val _isLoading = MutableStateFlow(false)
     val isLoading: StateFlow<Boolean> = _isLoading.asStateFlow()
@@ -289,19 +298,39 @@ class PlaylistViewModel(
         title: String? = null,
         description: String? = null,
         isPublic: Boolean = false,
+        targetTitle: String? = null,
         onComplete: ((Playlist?) -> Unit)? = null
     ) {
+        val sessionAccountKey = userPreferences.getAccountKey()
+        val sessionToken = userPreferences.getToken()
+        val resolvedTargetTitle = targetTitle?.takeIf { it.isNotBlank() }
+            ?: title?.takeIf { it.isNotBlank() }
+            ?: playlist.value?.title?.takeIf { it.isNotBlank() }
+            ?: playlist.value?.name?.takeIf { it.isNotBlank() }
+            ?: _remotePlaylist.value?.title?.takeIf { it.isNotBlank() }
+            ?: _remotePlaylist.value?.name?.takeIf { it.isNotBlank() }
+
         viewModelScope.launch {
             _isLoading.value = true
             val result = musicRepository.clonePlaylist(
                 playlistKey = playlistKey,
                 title = title,
                 description = description,
-                isPublic = isPublic
+                isPublic = isPublic,
+                targetTitle = resolvedTargetTitle
             )
+            if (userPreferences.getAccountKey() != sessionAccountKey ||
+                userPreferences.getToken() != sessionToken
+            ) {
+                return@launch
+            }
             _isLoading.value = false
             if (result.isSuccess) {
-                onComplete?.invoke(result.getOrNull())
+                val cloned = result.getOrNull()
+                if (cloned != null) {
+                    _userMessage.value = formatCloneMessage(cloned)
+                }
+                onComplete?.invoke(cloned)
             } else {
                 _userMessage.value = result.exceptionOrNull()?.message ?: "Failed to clone playlist"
                 onComplete?.invoke(null)
@@ -310,13 +339,29 @@ class PlaylistViewModel(
     }
 
     fun saveToLibrary(onComplete: ((Boolean) -> Unit)? = null) {
+        val sessionAccountKey = userPreferences.getAccountKey()
+        val sessionToken = userPreferences.getToken()
         viewModelScope.launch {
             _isLoading.value = true
             val targetId = playlist.value?.serverId ?: playlistKey
-            val result = musicRepository.savePlaylistToLibrary(targetId)
+            val displayTitle = playlist.value?.title?.ifBlank { null }
+                ?: playlist.value?.name?.ifBlank { null }
+                ?: _remotePlaylist.value?.title?.ifBlank { null }
+                ?: _remotePlaylist.value?.name?.ifBlank { null }
+                ?: playlistKey
+            val result = musicRepository.savePlaylistToLibraryStatus(targetId)
+            if (userPreferences.getAccountKey() != sessionAccountKey ||
+                userPreferences.getToken() != sessionToken
+            ) {
+                return@launch
+            }
             _isLoading.value = false
             if (result.isSuccess) {
-                _userMessage.value = "Saved to library"
+                val status = result.getOrNull() ?: PlaylistBookmarkStatus.CONFIRMED
+                _userMessage.value = when (status) {
+                    PlaylistBookmarkStatus.CONFIRMED -> "Saved \"$displayTitle\" to your library"
+                    PlaylistBookmarkStatus.PENDING_SYNC -> "Saved \"$displayTitle\" locally (pending sync)"
+                }
                 _remotePlaylist.value = _remotePlaylist.value?.copy(isSaved = true)
             } else {
                 _userMessage.value = result.exceptionOrNull()?.message ?: "Failed to save to library"
@@ -326,13 +371,29 @@ class PlaylistViewModel(
     }
 
     fun removeFromLibrary(onComplete: ((Boolean) -> Unit)? = null) {
+        val sessionAccountKey = userPreferences.getAccountKey()
+        val sessionToken = userPreferences.getToken()
         viewModelScope.launch {
             _isLoading.value = true
             val targetId = playlist.value?.serverId ?: playlistKey
-            val result = musicRepository.removePlaylistFromLibrary(targetId)
+            val displayTitle = playlist.value?.title?.ifBlank { null }
+                ?: playlist.value?.name?.ifBlank { null }
+                ?: _remotePlaylist.value?.title?.ifBlank { null }
+                ?: _remotePlaylist.value?.name?.ifBlank { null }
+                ?: playlistKey
+            val result = musicRepository.removePlaylistFromLibraryStatus(targetId)
+            if (userPreferences.getAccountKey() != sessionAccountKey ||
+                userPreferences.getToken() != sessionToken
+            ) {
+                return@launch
+            }
             _isLoading.value = false
             if (result.isSuccess) {
-                _userMessage.value = "Removed from library"
+                val status = result.getOrNull() ?: PlaylistBookmarkStatus.CONFIRMED
+                _userMessage.value = when (status) {
+                    PlaylistBookmarkStatus.CONFIRMED -> "Removed \"$displayTitle\" from your library"
+                    PlaylistBookmarkStatus.PENDING_SYNC -> "Removed \"$displayTitle\" locally (pending sync)"
+                }
                 _remotePlaylist.value = _remotePlaylist.value?.copy(isSaved = false)
             } else {
                 _userMessage.value = result.exceptionOrNull()?.message ?: "Failed to remove from library"
@@ -437,5 +498,15 @@ class PlaylistViewModel(
 
     fun clearUserMessage() {
         _userMessage.value = null
+    }
+
+    companion object {
+        fun formatCloneMessage(cloned: Playlist): String {
+            return if (cloned.syncState == PlaylistSyncState.PENDING_CREATE) {
+                "Queued \"${cloned.title}\" to save (pending sync)"
+            } else {
+                "Saved \"${cloned.title}\" to your library"
+            }
+        }
     }
 }

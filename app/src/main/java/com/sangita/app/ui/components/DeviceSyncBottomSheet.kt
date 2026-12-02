@@ -36,6 +36,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.SheetState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
@@ -53,6 +54,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.sangita.app.sync.SyncedDevice
+import com.sangita.app.sync.TransferFailureState
 import com.sangita.app.ui.theme.SangitaThemeColors
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -62,7 +64,8 @@ fun DeviceSyncBottomSheet(
     devices: List<SyncedDevice>,
     onTransfer: (String) -> Unit,
     onDismiss: () -> Unit,
-    onRefresh: (() -> Unit)? = null
+    onRefresh: (() -> Unit)? = null,
+    transferFailure: TransferFailureState? = null
 ) {
     val colors = SangitaThemeColors.current
 
@@ -144,6 +147,47 @@ fun DeviceSyncBottomSheet(
             }
 
             Spacer(modifier = Modifier.height(14.dp))
+
+            if (transferFailure != null) {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 12.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Transfer failed",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                            Text(
+                                text = transferFailure.error,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                        }
+                        if (transferFailure.retryable) {
+                            TextButton(onClick = { transferFailure.retryAction() }) {
+                                Text(
+                                    text = "Retry",
+                                    color = MaterialTheme.colorScheme.error,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
+            }
 
             if (devices.isEmpty()) {
                 Column(

@@ -127,7 +127,14 @@ fun PlaylistDetailScreen(
 
     val currentPlayingTrackId by viewModel.currentPlayingTrackId.collectAsState()
     val devices by viewModel.devices.collectAsState()
+    val transferFailure by viewModel.transferFailure.collectAsState()
     var showDevicesSheet by remember { mutableStateOf(false) }
+
+    LaunchedEffect(transferFailure) {
+        if (transferFailure != null) {
+            showDevicesSheet = true
+        }
+    }
 
     var showEditDialog by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
@@ -737,13 +744,8 @@ fun PlaylistDetailScreen(
                 TextButton(
                     onClick = {
                         showCloneConfirm = false
-                        viewModel.clonePlaylist { cloned ->
-                            if (cloned != null) {
-                                scope.launch {
-                                    snackbarHostState.showSnackbar("Saved \"${cloned.title}\" to your library")
-                                }
-                            }
-                        }
+                        // PlaylistViewModel emits _userMessage for both SYNCED and PENDING_CREATE outcomes.
+                        viewModel.clonePlaylist(targetTitle = displayTitle)
                     }
                 ) {
                     Text("Save", color = themeColors.accent, fontWeight = FontWeight.Bold)
@@ -808,8 +810,12 @@ fun PlaylistDetailScreen(
                 viewModel.transferPlayback(targetId)
                 showDevicesSheet = false
             },
-            onDismiss = { showDevicesSheet = false },
-            onRefresh = viewModel::refreshDevices
+            onDismiss = {
+                viewModel.clearTransferFailure()
+                showDevicesSheet = false
+            },
+            onRefresh = viewModel::refreshDevices,
+            transferFailure = transferFailure
         )
     }
 }

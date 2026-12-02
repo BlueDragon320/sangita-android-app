@@ -13,6 +13,7 @@ import com.sangita.app.data.local.dao.PlaybackEventDao
 import com.sangita.app.data.local.dao.PlaylistDao
 import com.sangita.app.data.local.dao.SyncQueueDao
 import com.sangita.app.data.local.dao.TrackDao
+import com.sangita.app.data.local.entity.CatalogTrackEntity
 import com.sangita.app.data.local.entity.FavoriteEntity
 import com.sangita.app.data.local.entity.LyricsCacheEntity
 import com.sangita.app.data.local.entity.PlaybackEventEntity
@@ -24,6 +25,7 @@ import com.sangita.app.data.local.entity.TrackEntity
 @Database(
     entities = [
         TrackEntity::class,
+        CatalogTrackEntity::class,
         PlaylistEntity::class,
         PlaylistTrackCrossRef::class,
         FavoriteEntity::class,
@@ -31,7 +33,7 @@ import com.sangita.app.data.local.entity.TrackEntity
         PlaybackEventEntity::class,
         LyricsCacheEntity::class
     ],
-    version = 5,
+    version = 6,
     exportSchema = true
 )
 @TypeConverters(SangitaTypeConverters::class)
@@ -161,6 +163,25 @@ abstract class SangitaDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("""
+                    CREATE TABLE IF NOT EXISTS `catalog_tracks` (
+                        `account_key` TEXT NOT NULL,
+                        `track_id` TEXT NOT NULL,
+                        `source_playlist` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `artist` TEXT NOT NULL,
+                        `album` TEXT NOT NULL DEFAULT '',
+                        `duration_seconds` REAL,
+                        `remote_url` TEXT NOT NULL,
+                        PRIMARY KEY(`account_key`, `track_id`)
+                    )
+                """.trimIndent())
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_catalog_tracks_account_key` ON `catalog_tracks` (`account_key`)")
+            }
+        }
+
         @Volatile
         private var INSTANCE: SangitaDatabase? = null
 
@@ -171,7 +192,7 @@ abstract class SangitaDatabase : RoomDatabase() {
                     SangitaDatabase::class.java,
                     "sangita.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
                     .build()
                 INSTANCE = instance
                 instance

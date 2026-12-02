@@ -6,12 +6,14 @@ import com.sangita.app.domain.model.PlaylistKind
 import com.sangita.app.domain.model.PlaylistSyncState
 import com.sangita.app.domain.model.Track
 import com.sangita.app.domain.repository.MusicRepository
+import com.sangita.app.domain.repository.PlaylistBookmarkStatus
 import com.sangita.app.download.SangitaDownloadManager
 import com.sangita.app.sync.NetworkConnectivityObserver
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.mockk
 import io.mockk.verify
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -396,6 +398,72 @@ class PlaylistViewModelTest {
     }
 
     @Test
+    fun saveToLibrary_success_showsSavedWithNameMessage() = runTest(testDispatcher) {
+        val viewModel = createViewModel("pl-save-test")
+        fakeRepository.setPlaylist("pl-save-test", Playlist(id = "pl-save-test", title = "Road Trip"))
+        advanceUntilIdle()
+
+        var successCallback = false
+        viewModel.saveToLibrary { success ->
+            successCallback = success
+        }
+        advanceUntilIdle()
+
+        assertTrue(successCallback)
+        assertEquals("Saved \"Road Trip\" to your library", viewModel.uiState.value.userMessage)
+    }
+
+    @Test
+    fun removeFromLibrary_success_showsRemovedWithNameMessage() = runTest(testDispatcher) {
+        val viewModel = createViewModel("pl-unsave-test")
+        fakeRepository.setPlaylist("pl-unsave-test", Playlist(id = "pl-unsave-test", title = "Road Trip"))
+        advanceUntilIdle()
+
+        var successCallback = false
+        viewModel.removeFromLibrary { success ->
+            successCallback = success
+        }
+        advanceUntilIdle()
+
+        assertTrue(successCallback)
+        assertEquals("Removed \"Road Trip\" from your library", viewModel.uiState.value.userMessage)
+    }
+
+    @Test
+    fun saveToLibrary_offlinePendingSync_showsPendingSyncMessage() = runTest(testDispatcher) {
+        fakeRepository.bookmarkSaveStatusResult = Result.success(PlaylistBookmarkStatus.PENDING_SYNC)
+        val viewModel = createViewModel("pl-save-offline")
+        fakeRepository.setPlaylist("pl-save-offline", Playlist(id = "pl-save-offline", title = "Road Trip"))
+        advanceUntilIdle()
+
+        var successCallback = false
+        viewModel.saveToLibrary { success ->
+            successCallback = success
+        }
+        advanceUntilIdle()
+
+        assertTrue(successCallback)
+        assertEquals("Saved \"Road Trip\" locally (pending sync)", viewModel.uiState.value.userMessage)
+    }
+
+    @Test
+    fun removeFromLibrary_offlinePendingSync_showsPendingSyncMessage() = runTest(testDispatcher) {
+        fakeRepository.bookmarkRemoveStatusResult = Result.success(PlaylistBookmarkStatus.PENDING_SYNC)
+        val viewModel = createViewModel("pl-unsave-offline")
+        fakeRepository.setPlaylist("pl-unsave-offline", Playlist(id = "pl-unsave-offline", title = "Road Trip"))
+        advanceUntilIdle()
+
+        var successCallback = false
+        viewModel.removeFromLibrary { success ->
+            successCallback = success
+        }
+        advanceUntilIdle()
+
+        assertTrue(successCallback)
+        assertEquals("Removed \"Road Trip\" locally (pending sync)", viewModel.uiState.value.userMessage)
+    }
+
+    @Test
     fun addTrack_and_removeTrack_callsRepository() = runTest(testDispatcher) {
         val viewModel = createViewModel("pl-tracks")
         advanceUntilIdle()
@@ -608,6 +676,103 @@ class PlaylistViewModelTest {
 
         assertFalse(viewModel.uiState.value.canDelete)
     }
+
+    @Test
+    fun clonePlaylist_onlineWithCollisionSuffix_showsPersistedTitleInSavedMessage() = runTest(testDispatcher) {
+        val viewModel = createViewModel("pl-road-trip")
+        fakeRepository.setPlaylist("pl-road-trip", Playlist(id = "pl-road-trip", title = "Road Trip"))
+        fakeRepository.clonePlaylistHandler = { _, _, _, _, _ ->
+            Result.success(
+                Playlist(
+                    id = "cloned-local-1",
+                    serverId = "srv-cloned-1",
+                    title = "Road Trip (1)",
+                    syncState = PlaylistSyncState.SYNCED
+                )
+            )
+        }
+        advanceUntilIdle()
+
+        var clonedResult: Playlist? = null
+        viewModel.clonePlaylist(targetTitle = "Road Trip") { cloned ->
+            clonedResult = cloned
+        }
+        advanceUntilIdle()
+
+        assertEquals("Road Trip (1)", clonedResult?.title)
+        assertEquals(PlaylistSyncState.SYNCED, clonedResult?.syncState)
+        assertEquals("Saved \"Road Trip (1)\" to your library", viewModel.uiState.value.userMessage)
+    }
+
+    @Test
+    fun clonePlaylist_offlinePendingCreate_showsQueuedPendingMessage() = runTest(testDispatcher) {
+        val viewModel = createViewModel("pl-road-trip")
+        fakeRepository.setPlaylist("pl-road-trip", Playlist(id = "pl-road-trip", title = "Road Trip"))
+        fakeRepository.clonePlaylistHandler = { _, _, _, _, _ ->
+            Result.success(
+                Playlist(
+                    id = "cloned-local-offline",
+                    serverId = null,
+                    title = "Road Trip (Copy)",
+                    syncState = PlaylistSyncState.PENDING_CREATE
+                )
+            )
+        }
+        advanceUntilIdle()
+
+        var clonedResult: Playlist? = null
+        viewModel.clonePlaylist(targetTitle = "Road Trip") { cloned ->
+            clonedResult = cloned
+        }
+        advanceUntilIdle()
+
+        assertEquals(PlaylistSyncState.PENDING_CREATE, clonedResult?.syncState)
+        assertEquals("Queued \"Road Trip (Copy)\" to save (pending sync)", viewModel.uiState.value.userMessage)
+    }
+
+    @Test
+    fun saveToLibrary_and_clonePlaylist_ignoreUpdatesWhenSessionChangesBeforeCompletion() = runTest(testDispatcher) {
+        fakePreferences.setTestUsername("alice")
+        fakePreferences.setTestToken("alice-token")
+
+        val saveGate = CompletableDeferred<Result<PlaylistBookmarkStatus>>()
+        val cloneGate = CompletableDeferred<Result<Playlist>>()
+        fakeRepository.savePlaylistOverride = { saveGate.await() }
+        fakeRepository.clonePlaylistHandler = { _, _, _, _, _ -> cloneGate.await() }
+
+        val viewModel = createViewModel("pl-session-race")
+        fakeRepository.setPlaylist("pl-session-race", Playlist(id = "pl-session-race", title = "Alice Mix"))
+        advanceUntilIdle()
+
+        var saveCallbackCalled = false
+        var cloneCallbackCalled = false
+        viewModel.saveToLibrary { saveCallbackCalled = true }
+        viewModel.clonePlaylist(targetTitle = "Alice Mix") { cloneCallbackCalled = true }
+
+        // Advance until both coroutines suspend on their gates
+        testScheduler.runCurrent()
+
+        // Bob signs in before Alice's operations complete
+        fakePreferences.setTestUsername("bob")
+        fakePreferences.setTestToken("bob-token")
+
+        saveGate.complete(Result.success(PlaylistBookmarkStatus.CONFIRMED))
+        cloneGate.complete(
+            Result.success(
+                Playlist(
+                    id = "cloned-alice",
+                    serverId = "srv-alice",
+                    title = "Alice Mix (Copy)",
+                    syncState = PlaylistSyncState.SYNCED
+                )
+            )
+        )
+        advanceUntilIdle()
+
+        assertNull("Stale session result must not set userMessage for Bob", viewModel.uiState.value.userMessage)
+        assertFalse("Stale saveToLibrary callback must be ignored after session switch", saveCallbackCalled)
+        assertFalse("Stale clonePlaylist callback must be ignored after session switch", cloneCallbackCalled)
+    }
 }
 
 // -------------------------------------------------------------
@@ -625,7 +790,9 @@ class FakeUserPreferences(
     override fun getRole(): String = testRole
     override fun setRole(role: String) { testRole = role }
     override fun getServerUrl(): String = testServerUrl
+    fun setTestServerUrl(url: String) { testServerUrl = url }
     override fun getToken(): String? = testToken
+    fun setTestToken(token: String?) { testToken = token }
 }
 
 class FakeConnectivityObserver(initialOnline: Boolean = true) : NetworkConnectivityObserver(null) {
@@ -691,6 +858,18 @@ open class FakeMusicRepository : MusicRepository {
 
     var lastToggledFavoriteTrack: Track? = null
 
+    var bookmarkSaveStatusResult: Result<PlaylistBookmarkStatus> = Result.success(PlaylistBookmarkStatus.CONFIRMED)
+    var bookmarkRemoveStatusResult: Result<PlaylistBookmarkStatus> = Result.success(PlaylistBookmarkStatus.CONFIRMED)
+    var savePlaylistOverride: (suspend (String) -> Result<PlaylistBookmarkStatus>)? = null
+
+    override suspend fun savePlaylistToLibraryStatus(playlistId: String): Result<PlaylistBookmarkStatus> {
+        return savePlaylistOverride?.invoke(playlistId) ?: bookmarkSaveStatusResult
+    }
+
+    override suspend fun removePlaylistFromLibraryStatus(playlistId: String): Result<PlaylistBookmarkStatus> {
+        return bookmarkRemoveStatusResult
+    }
+
     override suspend fun toggleFavorite(track: Track): Result<Boolean> {
         lastToggledFavoriteTrack = track
         return Result.success(true)
@@ -726,16 +905,20 @@ open class FakeMusicRepository : MusicRepository {
         return deletePlaylistResult
     }
 
+    var clonePlaylistHandler: (suspend (String, String?, String?, Boolean, String?) -> Result<Playlist>)? = null
+
     override suspend fun clonePlaylist(
         playlistKey: String,
         title: String?,
         description: String?,
-        isPublic: Boolean
+        isPublic: Boolean,
+        targetTitle: String?
     ): Result<Playlist> {
         lastClonedKey = playlistKey
+        clonePlaylistHandler?.let { return it(playlistKey, title, description, isPublic, targetTitle) }
         val cloned = Playlist(
             id = "cloned-id-123",
-            title = title ?: "Cloned",
+            title = title ?: targetTitle ?: "Cloned",
             description = description,
             visibility = if (isPublic) "public" else "private"
         )

@@ -13,6 +13,7 @@ import kotlinx.coroutines.CancellationException
 import com.sangita.app.sync.IncompleteSyncException
 import com.sangita.app.download.SangitaDownloadManager
 import com.sangita.app.player.PlaybackController
+import com.sangita.app.sync.TransferFailureState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -230,6 +231,13 @@ class HomeViewModel(
 
     val devices: StateFlow<List<com.sangita.app.sync.SyncedDevice>> = deviceSyncManager?.devices
         ?: MutableStateFlow(emptyList())
+
+    val transferFailure: StateFlow<TransferFailureState?> = deviceSyncManager?.transferFailure
+        ?: MutableStateFlow(null)
+
+    fun clearTransferFailure() {
+        deviceSyncManager?.clearTransferFailure()
+    }
 
     fun openDevicesSheet() {
         _uiState.update { it.copy(showDevicesSheet = true) }

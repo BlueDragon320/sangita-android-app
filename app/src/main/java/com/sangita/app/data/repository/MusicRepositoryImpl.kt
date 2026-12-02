@@ -1,6 +1,9 @@
 package com.sangita.app.data.repository
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import java.io.IOException
 import androidx.room.withTransaction
 import com.sangita.app.data.local.database.SangitaDatabase
 import com.sangita.app.sync.SangitaSyncWorker
@@ -8,6 +11,7 @@ import com.sangita.app.data.local.dao.FavoriteDao
 import com.sangita.app.data.local.dao.PlaylistDao
 import com.sangita.app.data.local.dao.SyncQueueDao
 import com.sangita.app.data.local.dao.TrackDao
+import com.sangita.app.data.local.entity.CatalogTrackEntity
 import com.sangita.app.data.local.entity.FavoriteEntity
 import com.sangita.app.data.local.entity.PlaylistEntity
 import com.sangita.app.data.local.entity.PlaylistTrackCrossRef
@@ -21,6 +25,7 @@ import com.sangita.app.data.remote.dto.AddArtistCollectionRequest
 import com.sangita.app.data.remote.dto.ArtistDetailDto
 import com.sangita.app.data.remote.dto.ArtistDto
 import com.sangita.app.data.remote.dto.CatalogSourceDto
+import com.sangita.app.data.remote.dto.ClonePlaylistRequest
 import com.sangita.app.data.remote.dto.PlaylistDetailDto
 import com.sangita.app.data.remote.dto.PlaylistDto
 import com.sangita.app.data.remote.dto.SaveTrackRequest
@@ -33,11 +38,13 @@ import com.sangita.app.domain.model.SyncActionType
 import com.sangita.app.domain.model.Track
 import com.sangita.app.domain.repository.ArtistAddCollectionResult
 import com.sangita.app.domain.repository.MusicRepository
+import com.sangita.app.domain.repository.PlaylistBookmarkStatus
 import com.sangita.app.sync.AddTrackPayload
 import com.sangita.app.sync.ClonePlaylistPayload
 import com.sangita.app.sync.CreatePlaylistPayload
 import com.sangita.app.sync.DeletePlaylistPayload
 import com.sangita.app.sync.RemoveTrackPayload
+import com.sangita.app.sync.SavePlaylistPayload
 import com.sangita.app.sync.SyncPayloadSerialization
 import com.sangita.app.sync.UpdatePlaylistPayload
 import kotlinx.coroutines.CancellationException
@@ -469,6 +476,114 @@ class MusicRepositoryImpl(
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
+    override fun observeCatalogTracks(): Flow<List<Track>> {
+        return userPreferences.observeAccountKey().flatMapLatest { accountKey ->
+            combine(
+                trackDao.observeCatalogTracksForAccount(accountKey),
+                trackDao.observeTracksForAccount(accountKey),
+                trackDao.observeDownloadedTracksForAccount(accountKey)
+            ) { catalogEntities, accountTracks, downloadedTracks ->
+                if (catalogEntities.isEmpty()) {
+                    accountTracks.map { it.toDomain() }
+                } else {
+                    val accountTrackMap = accountTracks.associateBy { it.id }
+                    val downloadedTrackMap = downloadedTracks.associateBy { it.id }
+                    catalogEntities.map { catalogTrack ->
+                        val enriched = downloadedTrackMap[catalogTrack.trackId]
+                            ?: accountTrackMap[catalogTrack.trackId]
+                        catalogTrack.toDomain(existingTrack = enriched)
+                    }
+                }
+            }
+        }
+    }
+
+    override suspend fun refreshCatalogTracks(): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            val requestAccountKey = userPreferences.getAccountKey()
+            val api = networkClient.createApiService()
+            val serverUrl = userPreferences.getServerUrl().trimEnd('/')
+            val catalogResp = api.getCatalogTracks()
+
+            val catalogEntities: List<CatalogTrackEntity> = when {
+                catalogResp.isSuccessful && catalogResp.body() != null -> {
+                    catalogResp.body()!!.tracks.mapNotNull { dto ->
+                        val trackPath = dto.trackPath.ifBlank { dto.path }.ifBlank { dto.id }
+                        if (trackPath.isBlank()) return@mapNotNull null
+                        val (fallbackTitle, fallbackArtist) = parseTrackMetadata(trackPath)
+                        val sourcePlaylist = dto.source.ifBlank { trackPath.substringBeforeLast('/', "Library") }
+                        CatalogTrackEntity(
+                            accountKey = requestAccountKey,
+                            trackId = trackPath,
+                            sourcePlaylist = sourcePlaylist,
+                            title = dto.title.ifBlank { fallbackTitle },
+                            artist = dto.artist.ifBlank { fallbackArtist },
+                            album = dto.album,
+                            durationSeconds = dto.duration,
+                            remoteUrl = "$serverUrl/api/stream/$trackPath"
+                        )
+                    }
+                }
+                catalogResp.code() in setOf(404, 405, 501) -> {
+                    val metadataResp = api.getTrackMetadata()
+                    if (!metadataResp.isSuccessful) {
+                        return@withContext Result.failure(
+                            Exception("Failed to fetch catalog metadata: HTTP ${metadataResp.code()}")
+                        )
+                    }
+                    val metadataMap = metadataResp.body() ?: emptyMap()
+                    val durationsMap = try {
+                        val durationsResp = api.getDurations()
+                        if (durationsResp.isSuccessful) durationsResp.body() ?: emptyMap() else emptyMap()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        emptyMap()
+                    }
+                    metadataMap.keys.sorted().map { trackPath ->
+                        val (fallbackTitle, fallbackArtist) = parseTrackMetadata(trackPath)
+                        val meta = metadataMap[trackPath]
+                        CatalogTrackEntity(
+                            accountKey = requestAccountKey,
+                            trackId = trackPath,
+                            sourcePlaylist = trackPath.substringBeforeLast('/', "Library"),
+                            title = meta?.title?.takeIf { it.isNotBlank() } ?: fallbackTitle,
+                            artist = meta?.artist?.takeIf { it.isNotBlank() } ?: fallbackArtist,
+                            album = meta?.album.orEmpty(),
+                            durationSeconds = durationsMap[trackPath],
+                            remoteUrl = "$serverUrl/api/stream/$trackPath"
+                        )
+                    }
+                }
+                else -> {
+                    return@withContext Result.failure(
+                        Exception("Failed to fetch catalog tracks: HTTP ${catalogResp.code()}")
+                    )
+                }
+            }
+
+            if (requestAccountKey != userPreferences.getAccountKey()) {
+                return@withContext Result.failure(IllegalStateException("Account changed"))
+            }
+
+            database.withTransaction {
+                if (requestAccountKey != userPreferences.getAccountKey()) {
+                    throw IllegalStateException("Account changed")
+                }
+                trackDao.clearCatalogTracksForAccount(requestAccountKey)
+                if (catalogEntities.isNotEmpty()) {
+                    trackDao.insertOrReplaceCatalogTracks(catalogEntities)
+                }
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
     override fun observePlaylists(): Flow<List<Playlist>> {
         return userPreferences.observeAccountKey().flatMapLatest { accountKey ->
             combine(
@@ -826,35 +941,165 @@ class MusicRepositoryImpl(
         }
     }
 
+    private fun isSameSession(
+        accountKey: String,
+        serverUrl: String,
+        token: String?
+    ): Boolean {
+        return userPreferences.getAccountKey() == accountKey &&
+            userPreferences.getServerUrl().trimEnd('/') == serverUrl.trimEnd('/') &&
+            userPreferences.getToken() == token
+    }
+
     override suspend fun clonePlaylist(
         playlistKey: String,
         title: String?,
         description: String?,
-        isPublic: Boolean
+        isPublic: Boolean,
+        targetTitle: String?
     ): Result<Playlist> = withContext(Dispatchers.IO) {
         if (!v2Supported) {
             return@withContext Result.failure(
                 UnsupportedOperationException("This feature requires Sangita Server V2 or newer.")
             )
         }
+        val requestAccountKey = userPreferences.getAccountKey()
+        val requestServerUrl = userPreferences.getServerUrl()
+        val requestToken = userPreferences.getToken()
+        val requestUsername = userPreferences.getUsername()
         try {
-            val accountKey = userPreferences.getAccountKey()
-            val entity = playlistDao.getPlaylistByKey(accountKey, playlistKey)
-                ?: playlistDao.getPlaylistByTitle(accountKey, playlistKey)
+            val entity = playlistDao.getPlaylistByKey(requestAccountKey, playlistKey)
+                ?: playlistDao.getPlaylistByTitle(requestAccountKey, playlistKey)
+                ?: playlistDao.getPlaylistByServerId(requestAccountKey, playlistKey)
 
             val newLocalKey = UUID.randomUUID().toString()
-            val cloneTitle = title?.takeIf { it.isNotBlank() } ?: "${entity?.title ?: "Playlist"} (Copy)"
+            val baseName = targetTitle?.takeIf { it.isNotBlank() }
+                ?: entity?.title?.takeIf { it.isNotBlank() }
+                ?: title?.takeIf { it.isNotBlank() }
+                ?: "Playlist"
+            val cloneTitle = title?.takeIf { it.isNotBlank() }
+                ?: (if (baseName.endsWith(" (Copy)")) baseName else "$baseName (Copy)")
             val visibility = if (isPublic) "public" else "private"
+            val cloneDescription = description ?: entity?.description
+            val sourceServerId = entity?.serverId?.takeIf { it.isNotBlank() } ?: playlistKey
+            val idempotencyKey = UUID.randomUUID().toString()
+
+            if (isOnline() && sourceServerId.isNotBlank()) {
+                val apiResult: Result<Playlist>? = try {
+                    val api = networkClient.createApiService()
+                    val resp = api.clonePlaylist(
+                        sourceServerId,
+                        ClonePlaylistRequest(
+                            title = cloneTitle,
+                            description = cloneDescription,
+                            visibility = visibility,
+                            idempotencyKey = idempotencyKey
+                        )
+                    )
+                    if (!isSameSession(requestAccountKey, requestServerUrl, requestToken)) {
+                        Result.failure(IllegalStateException("Account changed"))
+                    } else if (resp.isSuccessful && resp.body() != null) {
+                        val body = resp.body()!!
+                        val resolvedTitle = body.title.ifBlank { cloneTitle }
+                        val coverTrack = body.tracks.firstOrNull { it.isAvailable }?.trackPath
+                            ?: entity?.coverTrackPath
+                        val syncedEntity = PlaylistEntity(
+                            localKey = newLocalKey,
+                            serverId = body.id,
+                            accountKey = requestAccountKey,
+                            title = resolvedTitle,
+                            kind = PlaylistKind.PERSONAL.name,
+                            owner = body.owner ?: requestUsername,
+                            visibility = body.visibility.ifBlank { visibility },
+                            description = body.description ?: cloneDescription,
+                            trackCount = if (body.trackCount > 0) body.trackCount else body.tracks.size,
+                            coverTrackPath = coverTrack,
+                            unavailableCount = body.unavailableCount,
+                            createdAt = System.currentTimeMillis(),
+                            lastSyncedAt = System.currentTimeMillis(),
+                            syncState = PlaylistSyncState.SYNCED.name
+                        )
+                        val trackEntities = mutableListOf<TrackEntity>()
+                        val cleanServerUrl = requestServerUrl.trimEnd('/')
+                        for (t in body.tracks) {
+                            val existingTrack = trackDao.getTrackById(t.trackPath)
+                            val (fallbackTitle, fallbackArtist) = parseTrackMetadata(t.trackPath)
+                            trackEntities.add(
+                                TrackEntity(
+                                    id = t.trackPath,
+                                    playlistName = resolvedTitle,
+                                    title = t.title.takeIf { it.isNotBlank() } ?: existingTrack?.title ?: fallbackTitle,
+                                    artist = t.artist.takeIf { it.isNotBlank() } ?: existingTrack?.artist ?: fallbackArtist,
+                                    durationSeconds = t.duration ?: existingTrack?.durationSeconds,
+                                    remoteUrl = "$cleanServerUrl/api/stream/${t.trackPath}",
+                                    localFilePath = existingTrack?.localFilePath,
+                                    isDownloaded = existingTrack?.isDownloaded ?: false,
+                                    downloadStatus = existingTrack?.downloadStatus ?: DownloadStatus.IDLE,
+                                    downloadProgress = existingTrack?.downloadProgress ?: 0,
+                                    fileSizeBytes = existingTrack?.fileSizeBytes ?: 0L,
+                                    isFavorite = existingTrack?.isFavorite ?: false,
+                                    downloadedAt = existingTrack?.downloadedAt
+                                )
+                            )
+                        }
+                        database.withTransaction {
+                            if (!isSameSession(requestAccountKey, requestServerUrl, requestToken)) {
+                                throw IllegalStateException("Account changed")
+                            }
+                            playlistDao.insertOrReplace(syncedEntity)
+                            if (trackEntities.isNotEmpty()) {
+                                trackDao.insertOrReplaceAll(trackEntities)
+                            }
+                            if (body.tracks.isNotEmpty()) {
+                                val newRefs = body.tracks.mapIndexed { idx, track ->
+                                    PlaylistTrackCrossRef(
+                                        playlistLocalKey = newLocalKey,
+                                        trackId = track.trackPath,
+                                        position = idx,
+                                        isAvailable = track.isAvailable
+                                    )
+                                }
+                                playlistDao.insertCrossRefs(newRefs)
+                            }
+                        }
+                        Result.success(syncedEntity.toDomain())
+                    } else {
+                        Result.failure(Exception("Failed to clone playlist: HTTP ${resp.code()}"))
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: IOException) {
+                    if (!isSameSession(requestAccountKey, requestServerUrl, requestToken)) {
+                        Result.failure(IllegalStateException("Account changed"))
+                    } else {
+                        null
+                    }
+                } catch (e: Exception) {
+                    if (!isSameSession(requestAccountKey, requestServerUrl, requestToken)) {
+                        Result.failure(IllegalStateException("Account changed"))
+                    } else {
+                        Result.failure(e)
+                    }
+                }
+
+                if (apiResult != null) {
+                    return@withContext apiResult
+                }
+            }
+
+            if (!isSameSession(requestAccountKey, requestServerUrl, requestToken)) {
+                return@withContext Result.failure(IllegalStateException("Account changed"))
+            }
 
             val clonedEntity = PlaylistEntity(
                 localKey = newLocalKey,
                 serverId = null,
-                accountKey = accountKey,
+                accountKey = requestAccountKey,
                 title = cloneTitle,
                 kind = PlaylistKind.PERSONAL.name,
-                owner = userPreferences.getUsername(),
+                owner = requestUsername,
                 visibility = visibility,
-                description = description ?: entity?.description,
+                description = cloneDescription,
                 trackCount = entity?.trackCount ?: 0,
                 coverTrackPath = entity?.coverTrackPath,
                 unavailableCount = 0,
@@ -864,6 +1109,9 @@ class MusicRepositoryImpl(
             )
 
             database.withTransaction {
+                if (!isSameSession(requestAccountKey, requestServerUrl, requestToken)) {
+                    throw IllegalStateException("Account changed")
+                }
                 playlistDao.insertOrReplace(clonedEntity)
                 if (entity != null) {
                     val sourceTracks = playlistDao.observeTracksForPlaylist(entity.localKey).firstOrNull() ?: emptyList()
@@ -880,84 +1128,171 @@ class MusicRepositoryImpl(
                     }
                 }
 
-                val sourceServerId = entity?.serverId ?: playlistKey
                 val payload = SyncPayloadSerialization.encodeClonePlaylist(
                     ClonePlaylistPayload(
                         sourceServerId = sourceServerId,
                         newLocalKey = newLocalKey,
                         title = cloneTitle,
-                        description = description ?: entity?.description,
-                        visibility = visibility
+                        description = cloneDescription,
+                        visibility = visibility,
+                        idempotencyKey = idempotencyKey
                     )
                 )
                 syncQueueDao.enqueueAction(
                     SyncQueueEntity(
-                        accountKey = accountKey,
+                        accountKey = requestAccountKey,
                         actionType = SyncActionType.CLONE_PLAYLIST,
                         payloadJson = payload
                     )
                 )
             }
-            SangitaSyncWorker.enqueueOneTime(context)
+            try {
+                SangitaSyncWorker.enqueueOneTime(context)
+            } catch (_: Exception) {}
 
             Result.success(clonedEntity.toDomain())
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Result.failure(e)
+            if (!isSameSession(requestAccountKey, requestServerUrl, requestToken)) {
+                Result.failure(IllegalStateException("Account changed"))
+            } else {
+                Result.failure(e)
+            }
         }
     }
 
-    override suspend fun savePlaylistToLibrary(playlistId: String): Result<Unit> = withContext(Dispatchers.IO) {
-        val wasSaved = userPreferences.isPlaylistSaved(playlistId)
-        userPreferences.setPlaylistSaved(playlistId, true)
-        try {
+    private fun isOnline(): Boolean {
+        return try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val net = cm?.activeNetwork ?: return true
+            val caps = cm.getNetworkCapabilities(net) ?: return true
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    override suspend fun savePlaylistToLibrary(playlistId: String): Result<Unit> =
+        savePlaylistToLibraryStatus(playlistId).map { Unit }
+
+    override suspend fun removePlaylistFromLibrary(playlistId: String): Result<Unit> =
+        removePlaylistFromLibraryStatus(playlistId).map { Unit }
+
+    override suspend fun savePlaylistToLibraryStatus(playlistId: String): Result<PlaylistBookmarkStatus> = withContext(Dispatchers.IO) {
+        updatePlaylistBookmarkStatus(playlistId = playlistId, isSaved = true)
+    }
+
+    override suspend fun removePlaylistFromLibraryStatus(playlistId: String): Result<PlaylistBookmarkStatus> = withContext(Dispatchers.IO) {
+        updatePlaylistBookmarkStatus(playlistId = playlistId, isSaved = false)
+    }
+
+    private suspend fun updatePlaylistBookmarkStatus(
+        playlistId: String,
+        isSaved: Boolean
+    ): Result<PlaylistBookmarkStatus> {
+        val requestAccountKey = userPreferences.getAccountKey()
+        val requestServerUrl = userPreferences.getServerUrl()
+        val requestToken = userPreferences.getToken()
+
+        if (!isOnline()) {
+            return stageOfflinePlaylistSaveForSession(
+                playlistId = playlistId,
+                isSaved = isSaved,
+                targetAccountKey = requestAccountKey,
+                targetServerUrl = requestServerUrl,
+                targetToken = requestToken
+            ).map { PlaylistBookmarkStatus.PENDING_SYNC }
+        }
+        return try {
             val api = networkClient.createApiService()
-            val resp = api.savePlaylistToLibrary(playlistId)
+            val resp = if (isSaved) {
+                api.savePlaylistToLibrary(playlistId)
+            } else {
+                api.removePlaylistFromLibrary(playlistId)
+            }
+            if (!isSameSession(requestAccountKey, requestServerUrl, requestToken)) {
+                return Result.failure(IllegalStateException("Account changed"))
+            }
             if (resp.isSuccessful) {
-                userPreferences.setPlaylistSaved(playlistId, true)
+                userPreferences.setPlaylistSaved(playlistId, isSaved)
                 try {
                     refreshPlaylists()
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {}
-                Result.success(Unit)
+                Result.success(PlaylistBookmarkStatus.CONFIRMED)
             } else {
-                userPreferences.setPlaylistSaved(playlistId, wasSaved)
-                Result.failure(Exception("Failed to save playlist: HTTP ${resp.code()}"))
+                val actionWord = if (isSaved) "save" else "remove"
+                Result.failure(Exception("Failed to $actionWord playlist: HTTP ${resp.code()}"))
             }
         } catch (e: CancellationException) {
-            userPreferences.setPlaylistSaved(playlistId, wasSaved)
             throw e
+        } catch (_: IOException) {
+            if (!isSameSession(requestAccountKey, requestServerUrl, requestToken)) {
+                return Result.failure(IllegalStateException("Account changed"))
+            }
+            stageOfflinePlaylistSaveForSession(
+                playlistId = playlistId,
+                isSaved = isSaved,
+                targetAccountKey = requestAccountKey,
+                targetServerUrl = requestServerUrl,
+                targetToken = requestToken
+            ).map { PlaylistBookmarkStatus.PENDING_SYNC }
         } catch (e: Exception) {
-            userPreferences.setPlaylistSaved(playlistId, wasSaved)
-            Result.failure(e)
+            if (!isSameSession(requestAccountKey, requestServerUrl, requestToken)) {
+                Result.failure(IllegalStateException("Account changed"))
+            } else {
+                Result.failure(e)
+            }
         }
     }
 
-    override suspend fun removePlaylistFromLibrary(playlistId: String): Result<Unit> = withContext(Dispatchers.IO) {
-        val wasSaved = userPreferences.isPlaylistSaved(playlistId)
-        userPreferences.setPlaylistSaved(playlistId, false)
-        try {
-            val api = networkClient.createApiService()
-            val resp = api.removePlaylistFromLibrary(playlistId)
-            if (resp.isSuccessful) {
-                userPreferences.setPlaylistSaved(playlistId, false)
+    override suspend fun stageOfflinePlaylistSave(playlistId: String, isSaved: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
+        val requestAccountKey = userPreferences.getAccountKey()
+        val requestServerUrl = userPreferences.getServerUrl()
+        val requestToken = userPreferences.getToken()
+        stageOfflinePlaylistSaveForSession(
+            playlistId = playlistId,
+            isSaved = isSaved,
+            targetAccountKey = requestAccountKey,
+            targetServerUrl = requestServerUrl,
+            targetToken = requestToken
+        )
+    }
+
+    private suspend fun stageOfflinePlaylistSaveForSession(
+        playlistId: String,
+        isSaved: Boolean,
+        targetAccountKey: String,
+        targetServerUrl: String,
+        targetToken: String?
+    ): Result<Unit> {
+        if (!isSameSession(targetAccountKey, targetServerUrl, targetToken)) {
+            return Result.failure(IllegalStateException("Account changed"))
+        }
+        return try {
+            val actionId = syncQueueDao.enqueueAction(
+                SyncQueueEntity(
+                    accountKey = targetAccountKey,
+                    actionType = if (isSaved) SyncActionType.SAVE_PLAYLIST else SyncActionType.REMOVE_SAVED_PLAYLIST,
+                    payloadJson = json.encodeToString(SavePlaylistPayload(playlistId = playlistId))
+                )
+            )
+            if (!isSameSession(targetAccountKey, targetServerUrl, targetToken)) {
                 try {
-                    refreshPlaylists()
-                } catch (e: CancellationException) {
-                    throw e
+                    syncQueueDao.deleteAction(actionId)
                 } catch (_: Exception) {}
-                Result.success(Unit)
-            } else {
-                userPreferences.setPlaylistSaved(playlistId, wasSaved)
-                Result.failure(Exception("Failed to remove playlist: HTTP ${resp.code()}"))
+                return Result.failure(IllegalStateException("Account changed"))
             }
+            userPreferences.setPlaylistSaved(playlistId, isSaved)
+            try {
+                SangitaSyncWorker.enqueueOneTime(context)
+            } catch (_: Exception) {}
+            Result.success(Unit)
         } catch (e: CancellationException) {
-            userPreferences.setPlaylistSaved(playlistId, wasSaved)
             throw e
         } catch (e: Exception) {
-            userPreferences.setPlaylistSaved(playlistId, wasSaved)
             Result.failure(e)
         }
     }

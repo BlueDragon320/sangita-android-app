@@ -6,6 +6,7 @@ import com.sangita.app.data.remote.dto.AddTrackResponseDto
 import com.sangita.app.data.remote.dto.ArtistAddCollectionResponseDto
 import com.sangita.app.data.remote.dto.ArtistDetailDto
 import com.sangita.app.data.remote.dto.ArtistsResponseDto
+import com.sangita.app.data.remote.dto.CatalogTracksResponseDto
 import com.sangita.app.data.remote.dto.ClonePlaylistRequest
 import com.sangita.app.data.remote.dto.CreatePlaylistRequest
 import com.sangita.app.data.remote.dto.CreateUserPlaylistRequest
@@ -124,6 +125,9 @@ interface SangitaApiService {
         @Path("id") playlistId: String,
         @Query("track_path") trackPath: String
     ): Response<RemoveTrackResponseDto>
+
+    @GET("/api/tracks")
+    suspend fun getCatalogTracks(): Response<CatalogTracksResponseDto>
 
     @GET("/api/durations")
     suspend fun getDurations(): Response<Map<String, Double?>>

@@ -65,6 +65,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -130,7 +131,14 @@ fun HomeScreen(
     val playbackState = viewModel.playbackState.collectAsState()
     val tracksMap by viewModel.tracksMap.collectAsState()
     val devices by viewModel.devices.collectAsState()
+    val transferFailure by viewModel.transferFailure.collectAsState()
     val activeDownloads by viewModel.activeDownloads.collectAsState()
+
+    LaunchedEffect(transferFailure) {
+        if (transferFailure != null) {
+            viewModel.openDevicesSheet()
+        }
+    }
     val activeDownloadsCount by viewModel.activeDownloadsCount.collectAsState()
     val totalDownloadSpeed by viewModel.totalDownloadSpeed.collectAsState()
     val playlists by viewModel.playlists.collectAsState()
@@ -977,8 +985,12 @@ fun HomeScreen(
                 sheetState = devicesSheetState,
                 devices = devices,
                 onTransfer = viewModel::transferPlayback,
-                onDismiss = viewModel::closeDevicesSheet,
-                onRefresh = viewModel::refreshDevices
+                onDismiss = {
+                    viewModel.clearTransferFailure()
+                    viewModel.closeDevicesSheet()
+                },
+                onRefresh = viewModel::refreshDevices,
+                transferFailure = transferFailure
             )
         }
 

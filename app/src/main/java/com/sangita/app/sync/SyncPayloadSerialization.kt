@@ -66,6 +66,12 @@ data class RemoveTrackPayload(
 
 @OptIn(ExperimentalSerializationApi::class)
 @Serializable
+data class SavePlaylistPayload(
+    @JsonNames("playlist_id", "id", "serverId") val playlistId: String
+)
+
+@OptIn(ExperimentalSerializationApi::class)
+@Serializable
 data class ClonePlaylistPayload(
     @JsonNames("source_server_id") val sourceServerId: String = "",
     @JsonNames("new_local_key") val newLocalKey: String = "",
@@ -168,6 +174,7 @@ object SyncPayloadSerialization {
                 }
                 SyncActionType.PLAY_EVENT -> json.decodeFromString<StatsPingRequest>(jsonStr)
                 SyncActionType.DATA_CONSUMPTION -> json.decodeFromString<RecordDataUsageRequest>(jsonStr)
+                SyncActionType.SAVE_PLAYLIST, SyncActionType.REMOVE_SAVED_PLAYLIST -> json.decodeFromString<SavePlaylistPayload>(jsonStr)
             }
         } catch (_: Exception) {
             null

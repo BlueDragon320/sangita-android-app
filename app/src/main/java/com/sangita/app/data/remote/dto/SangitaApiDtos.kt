@@ -26,6 +26,24 @@ data class SetFavoriteRequest(
 data class TrackMetadataDto(val title: String? = null, val artist: String? = null, val album: String? = null)
 
 @Serializable
+data class CatalogTrackDto(
+    val id: String = "",
+    val path: String = "",
+    @SerialName("track_path") val trackPath: String = "",
+    val title: String = "",
+    val artist: String = "",
+    val album: String = "",
+    val duration: Double? = null,
+    val source: String = ""
+)
+
+@Serializable
+data class CatalogTracksResponseDto(
+    val tracks: List<CatalogTrackDto> = emptyList(),
+    val total: Int = 0
+)
+
+@Serializable
 data class ToggleFavoriteResponse(
     @SerialName("is_favorite") val isFavorite: Boolean,
     @SerialName("track_path") val trackPath: String,

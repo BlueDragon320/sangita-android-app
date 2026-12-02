@@ -19,6 +19,8 @@ enum class SyncActionType {
     REMOVE_TRACK,
     CLONE_PLAYLIST,
     TOGGLE_FAVORITE,
+    SAVE_PLAYLIST,
+    REMOVE_SAVED_PLAYLIST,
 
     // Legacy / telemetry actions preserved for backwards compatibility
     SET_FAVORITE,

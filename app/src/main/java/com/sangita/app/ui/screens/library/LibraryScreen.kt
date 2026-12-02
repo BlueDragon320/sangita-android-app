@@ -66,6 +66,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -137,12 +138,19 @@ fun LibraryScreen(
     val downloadedTracks by viewModel.downloadedTracks.collectAsState()
     val currentPlayingTrackId by viewModel.currentPlayingTrackId.collectAsState()
     val devices by viewModel.devices.collectAsState()
+    val transferFailure by viewModel.transferFailure.collectAsState()
     val activeDownloadsCount by viewModel.activeDownloadsCount.collectAsState()
     val recoverablePlaylists by viewModel.recoverableLegacyPlaylists.collectAsState()
     val playlists by viewModel.playlists.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     var showDevicesSheet by remember { mutableStateOf(false) }
+
+    LaunchedEffect(transferFailure) {
+        if (transferFailure != null) {
+            showDevicesSheet = true
+        }
+    }
     var showAddToPlaylistSheet by remember { mutableStateOf(false) }
     var selectedTrackForPlaylist by remember { mutableStateOf<Track?>(null) }
 
@@ -773,8 +781,12 @@ fun LibraryScreen(
                     viewModel.transferPlayback(targetId)
                     showDevicesSheet = false
                 },
-                onDismiss = { showDevicesSheet = false },
-                onRefresh = viewModel::refreshDevices
+                onDismiss = {
+                    viewModel.clearTransferFailure()
+                    showDevicesSheet = false
+                },
+                onRefresh = viewModel::refreshDevices,
+                transferFailure = transferFailure
             )
         }
 

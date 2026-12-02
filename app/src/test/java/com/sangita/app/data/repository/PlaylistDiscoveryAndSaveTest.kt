@@ -28,6 +28,7 @@ import com.sangita.app.data.remote.dto.SaveTrackRequest
 import com.sangita.app.domain.model.PlaylistKind
 import com.sangita.app.domain.model.PlaylistSyncState
 import com.sangita.app.domain.model.SyncActionType
+import com.sangita.app.domain.repository.PlaylistBookmarkStatus
 import com.sangita.app.sync.AddTrackPayload
 import com.sangita.app.sync.RemoveTrackPayload
 import com.sangita.app.sync.UpdatePlaylistPayload
@@ -127,10 +128,10 @@ class PlaylistDiscoveryAndSaveTest {
 
         val result = repository.savePlaylistToLibrary(playlistId)
 
-        assertTrue(result.isFailure)
-        assertTrue(result.exceptionOrNull() is IOException)
-        // Verify local state was reverted to false
-        assertFalse("Local state must revert to false on network error", userPreferences.isPlaylistSaved(playlistId))
+        assertTrue("Network error must succeed by staging to sync queue", result.isSuccess)
+        // Verify local state reflects pending save
+        assertTrue("Local state reflects pending save on network error", userPreferences.isPlaylistSaved(playlistId))
+        coVerify(atLeast = 1) { syncQueueDao.enqueueAction(match { it.actionType == SyncActionType.SAVE_PLAYLIST }) }
     }
 
     @Test
@@ -178,10 +179,10 @@ class PlaylistDiscoveryAndSaveTest {
 
         val result = repository.removePlaylistFromLibrary(playlistId)
 
-        assertTrue(result.isFailure)
-        assertTrue(result.exceptionOrNull() is IOException)
-        // Verify local state was reverted back to true
-        assertTrue("Local state must revert to previous state (true)", userPreferences.isPlaylistSaved(playlistId))
+        assertTrue("Network error must succeed by staging removal to sync queue", result.isSuccess)
+        // Verify local state reflects pending removal
+        assertFalse("Local state reflects pending removal on network error", userPreferences.isPlaylistSaved(playlistId))
+        coVerify(atLeast = 1) { syncQueueDao.enqueueAction(match { it.actionType == SyncActionType.REMOVE_SAVED_PLAYLIST }) }
     }
 
     @Test
@@ -618,5 +619,170 @@ class PlaylistDiscoveryAndSaveTest {
         coVerify(exactly = 0) { apiService.getPlaylistDetail("folder_soundtracks") }
         // Verify cross-refs were never inserted
         coVerify(exactly = 0) { playlistDao.insertCrossRefs(any()) }
+    }
+
+    @Test
+    fun `stageOfflinePlaylistSave leaves isPlaylistSaved untouched when syncQueueDao enqueueAction throws`() = runTest {
+        val playlistId = "pl_queue_failure"
+        assertFalse(userPreferences.isPlaylistSaved(playlistId))
+
+        coEvery { syncQueueDao.enqueueAction(any()) } throws RuntimeException("Disk full")
+
+        val saveRes = repository.stageOfflinePlaylistSave(playlistId, isSaved = true)
+        assertTrue(saveRes.isFailure)
+        assertFalse("isPlaylistSaved must remain false when enqueueAction fails", userPreferences.isPlaylistSaved(playlistId))
+
+        // Also test removal when previously saved
+        userPreferences.setPlaylistSaved(playlistId, true)
+        val removeRes = repository.stageOfflinePlaylistSave(playlistId, isSaved = false)
+        assertTrue(removeRes.isFailure)
+        assertTrue("isPlaylistSaved must remain true when enqueueAction fails", userPreferences.isPlaylistSaved(playlistId))
+    }
+
+    @Test
+    fun `savePlaylistToLibraryStatus reports CONFIRMED online and PENDING_SYNC offline without mutating prefs on queue error`() = runTest {
+        val onlineId = "pl_status_online"
+        coEvery { apiService.savePlaylistToLibrary(onlineId) } returns Response.success(mapOf("status" to "saved"))
+        coEvery { apiService.getPlaylists(any()) } returns Response.success(PlaylistsResponseDto(emptyList()))
+        coEvery { apiService.getDurations() } returns Response.success(emptyMap())
+        coEvery { apiService.getFavorites() } returns Response.success(emptyList())
+
+        val confirmed = repository.savePlaylistToLibraryStatus(onlineId)
+        assertEquals(PlaylistBookmarkStatus.CONFIRMED, confirmed.getOrNull())
+        assertTrue(userPreferences.isPlaylistSaved(onlineId))
+
+        val offlineId = "pl_status_offline"
+        coEvery { apiService.savePlaylistToLibrary(offlineId) } throws IOException("Offline")
+        val pending = repository.savePlaylistToLibraryStatus(offlineId)
+        assertEquals(PlaylistBookmarkStatus.PENDING_SYNC, pending.getOrNull())
+        assertTrue(userPreferences.isPlaylistSaved(offlineId))
+
+        val failedQueueId = "pl_status_queue_err"
+        coEvery { apiService.savePlaylistToLibrary(failedQueueId) } throws IOException("Offline")
+        coEvery { syncQueueDao.enqueueAction(any()) } throws IllegalStateException("Queue write failed")
+        val failed = repository.savePlaylistToLibraryStatus(failedQueueId)
+        assertTrue(failed.isFailure)
+        assertFalse("isPlaylistSaved must not be mutated if queue fallback fails", userPreferences.isPlaylistSaved(failedQueueId))
+    }
+
+    @Test
+    fun `clonePlaylist online persists server collision suffix and SYNCED state without queuing`() = runTest {
+        val activeAccount = "http://localhost:8080|alice"
+        every { userPreferences.getServerUrl() } returns "http://localhost:8080"
+        every { userPreferences.getUsername() } returns "alice"
+        every { userPreferences.getAccountKey() } returns activeAccount
+        every { userPreferences.getToken() } returns "alice-token"
+
+        val sourceEntity = PlaylistEntity(
+            localKey = "loc_road_trip",
+            serverId = "srv_road_trip",
+            accountKey = activeAccount,
+            title = "Road Trip",
+            kind = PlaylistKind.PERSONAL.name,
+            trackCount = 1
+        )
+        coEvery { playlistDao.getPlaylistByKey(activeAccount, "loc_road_trip") } returns sourceEntity
+
+        val serverReturned = PlaylistDetailDto(
+            id = "srv_road_trip_copy_1",
+            title = "Road Trip (1)",
+            owner = "alice",
+            visibility = "private",
+            trackCount = 1,
+            tracks = listOf(
+                PlaylistTrackDto(
+                    trackPath = "Travel/Highway.mp3",
+                    title = "Highway",
+                    artist = "Band",
+                    isAvailable = true
+                )
+            )
+        )
+        coEvery { apiService.clonePlaylist("srv_road_trip", any()) } returns Response.success(serverReturned)
+
+        var persistedEntity: PlaylistEntity? = null
+        coEvery { playlistDao.insertOrReplace(any()) } answers {
+            persistedEntity = firstArg()
+        }
+
+        val result = repository.clonePlaylist(
+            playlistKey = "loc_road_trip",
+            title = "Road Trip",
+            description = null,
+            isPublic = false,
+            targetTitle = "Road Trip"
+        )
+
+        assertTrue(result.isSuccess)
+        val cloned = result.getOrNull()!!
+        assertEquals("srv_road_trip_copy_1", cloned.serverId)
+        assertEquals("Road Trip (1)", cloned.title)
+        assertEquals(PlaylistSyncState.SYNCED, cloned.syncState)
+
+        assertNotNull(persistedEntity)
+        assertEquals("srv_road_trip_copy_1", persistedEntity?.serverId)
+        assertEquals("Road Trip (1)", persistedEntity?.title)
+        assertEquals(PlaylistSyncState.SYNCED.name, persistedEntity?.syncState)
+        assertEquals(activeAccount, persistedEntity?.accountKey)
+        coVerify(exactly = 0) { syncQueueDao.enqueueAction(any()) }
+    }
+
+    @Test
+    fun `clonePlaylist online HTTP error returns failure without local insert or sync queue`() = runTest {
+        val activeAccount = "http://localhost:8080|alice"
+        every { userPreferences.getServerUrl() } returns "http://localhost:8080"
+        every { userPreferences.getUsername() } returns "alice"
+        every { userPreferences.getAccountKey() } returns activeAccount
+        every { userPreferences.getToken() } returns "alice-token"
+
+        coEvery { playlistDao.getPlaylistByKey(activeAccount, "srv_private") } returns null
+        coEvery { playlistDao.getPlaylistByTitle(activeAccount, "srv_private") } returns null
+        coEvery { playlistDao.getPlaylistByServerId(activeAccount, "srv_private") } returns null
+        coEvery { apiService.clonePlaylist("srv_private", any()) } returns Response.error(
+            403,
+            "{\"error\":\"Forbidden\"}".toResponseBody()
+        )
+
+        val result = repository.clonePlaylist(playlistKey = "srv_private", targetTitle = "Forbidden")
+
+        assertTrue(result.isFailure)
+        assertTrue(result.exceptionOrNull()?.message?.contains("HTTP 403") == true)
+        coVerify(exactly = 0) { playlistDao.insertOrReplace(any()) }
+        coVerify(exactly = 0) { syncQueueDao.enqueueAction(any()) }
+    }
+
+    @Test
+    fun `clonePlaylist on IOException falls back to PENDING_CREATE and queues CLONE_PLAYLIST`() = runTest {
+        val activeAccount = "http://localhost:8080|alice"
+        every { userPreferences.getServerUrl() } returns "http://localhost:8080"
+        every { userPreferences.getUsername() } returns "alice"
+        every { userPreferences.getAccountKey() } returns activeAccount
+        every { userPreferences.getToken() } returns "alice-token"
+
+        coEvery { playlistDao.getPlaylistByKey(activeAccount, "srv_road_trip") } returns null
+        coEvery { playlistDao.getPlaylistByTitle(activeAccount, "srv_road_trip") } returns null
+        coEvery { playlistDao.getPlaylistByServerId(activeAccount, "srv_road_trip") } returns null
+        coEvery { apiService.clonePlaylist("srv_road_trip", any()) } throws IOException("Offline")
+
+        var persistedEntity: PlaylistEntity? = null
+        coEvery { playlistDao.insertOrReplace(any()) } answers {
+            persistedEntity = firstArg()
+        }
+
+        val result = repository.clonePlaylist(
+            playlistKey = "srv_road_trip",
+            targetTitle = "Road Trip"
+        )
+
+        assertTrue(result.isSuccess)
+        val cloned = result.getOrNull()!!
+        assertEquals("Road Trip (Copy)", cloned.title)
+        assertEquals(PlaylistSyncState.PENDING_CREATE, cloned.syncState)
+        assertEquals(PlaylistSyncState.PENDING_CREATE.name, persistedEntity?.syncState)
+        coVerify(exactly = 1) {
+            syncQueueDao.enqueueAction(
+                match { it.accountKey == activeAccount && it.actionType == SyncActionType.CLONE_PLAYLIST }
+            )
+        }
     }
 }

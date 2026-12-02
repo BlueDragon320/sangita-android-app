@@ -272,6 +272,7 @@ class LegacyQueueIngestionAndReportingTest {
         override suspend fun saveTrack(request: com.sangita.app.data.remote.dto.SaveTrackRequest): Response<com.sangita.app.data.remote.dto.SaveActionResponseDto> = Response.success(com.sangita.app.data.remote.dto.SaveActionResponseDto())
         override suspend fun removeTrack(trackPath: String): Response<Map<String, String>> = Response.success(emptyMap())
         override suspend fun getPlaylistDetail(playlistId: String): Response<PlaylistDetailDto> = throw UnsupportedOperationException()
+        override suspend fun getCatalogTracks(): Response<com.sangita.app.data.remote.dto.CatalogTracksResponseDto> = throw UnsupportedOperationException()
         override suspend fun getDurations(): Response<Map<String, Double?>> = throw UnsupportedOperationException()
         override suspend fun getTrackMetadata(): Response<Map<String, TrackMetadataDto>> = throw UnsupportedOperationException()
         override suspend fun streamAudio(filepath: String): Response<ResponseBody> = throw UnsupportedOperationException()

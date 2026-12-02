@@ -10,6 +10,7 @@ import com.sangita.app.download.SangitaDownloadManager
 import com.sangita.app.player.PlaybackController
 import com.sangita.app.sync.DeviceSyncManager
 import com.sangita.app.sync.SyncedDevice
+import com.sangita.app.sync.TransferFailureState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -28,6 +29,9 @@ class PlayerViewModel(
 
     val devices: StateFlow<List<SyncedDevice>> = deviceSyncManager?.devices
         ?: MutableStateFlow(emptyList())
+
+    val transferFailure: StateFlow<TransferFailureState?> = deviceSyncManager?.transferFailure
+        ?: MutableStateFlow(null)
 
     fun togglePlayPause() = playbackController.togglePlayPause()
     fun skipNext() = playbackController.skipNext()

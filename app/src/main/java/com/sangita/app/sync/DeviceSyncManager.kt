@@ -20,6 +20,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.UUID
 
 data class SyncedDevice(
     val deviceId: String,
@@ -42,6 +43,13 @@ data class RemotePlaybackState(
     val isTransferHandoff: Boolean = false,
     val originDeviceId: String? = null,
     val updatedAt: Long = 0L
+)
+
+data class TransferFailureState(
+    val targetDeviceId: String,
+    val error: String,
+    val retryable: Boolean = true,
+    val retryAction: () -> Unit
 )
 
 class DeviceSyncManager(
@@ -67,6 +75,28 @@ class DeviceSyncManager(
 
     private val _isActiveDevice = MutableStateFlow(false)
     val isActiveDevice: StateFlow<Boolean> = _isActiveDevice.asStateFlow()
+
+    private val _transferFailure = MutableStateFlow<TransferFailureState?>(null)
+    val transferFailure: StateFlow<TransferFailureState?> = _transferFailure.asStateFlow()
+
+    fun clearTransferFailure() {
+        _transferFailure.value = null
+    }
+
+    internal var pendingTransferTargetId: String? = null
+    internal var pendingTransferAttemptId: String? = null
+    private var transferTimeoutJob: Job? = null
+    internal var transferTimeoutMs: Long = DEFAULT_TRANSFER_TIMEOUT_MS
+    private var pendingTransferCorrelationId: Long = 0L
+    private var pendingTransferTrackId: String? = null
+    private var pendingTransferPositionMs: Long? = null
+    private var pendingTransferDurationMs: Long? = null
+    internal var pendingTransferWasActive: Boolean = false
+    internal var pendingTransferPreviousActiveDeviceId: String? = null
+
+    internal fun attachSocketForTesting(testSocket: Socket?) {
+        socket = testSocket
+    }
 
     var remoteCommandHandler: ((action: String, payload: JSONObject?) -> Unit)? = null
     var onOtherDeviceActiveCallback: ((activeDeviceId: String, state: RemotePlaybackState) -> Unit)? = null
@@ -154,6 +184,10 @@ class DeviceSyncManager(
                 _isConnected.value = false
             }
 
+            s.on("TRANSFER_FAILED") { args ->
+                handleTransferFailed(args.firstOrNull() as? JSONObject)
+            }
+
             s.on("DEVICE_LIST_UPDATED") { args ->
                 try {
                     val first = args.firstOrNull()
@@ -217,94 +251,7 @@ class DeviceSyncManager(
             }
 
             s.on("PLAYBACK_STATE_CHANGED") { args ->
-                try {
-                    val data = args.firstOrNull() as? JSONObject ?: return@on
-                    val stateObj = data.optJSONObject("state") ?: data
-                    val originId = stateObj.optString("originDeviceId", "")
-                    // A transfer acknowledgement also goes to its requester.
-                    // It carries the server's current track and must be applied.
-                    if (originId == myDeviceId && !stateObj.optBoolean("isTransferHandoff", false)) {
-                        return@on
-                    }
-
-                    val activeId = if (stateObj.has("activeDeviceId") && !stateObj.isNull("activeDeviceId")) {
-                        stateObj.optString("activeDeviceId", "")
-                    } else {
-                        null
-                    }?.takeIf { it.isNotBlank() && it != "null" }
-
-                    val trackId = if (stateObj.has("trackId") && !stateObj.isNull("trackId")) {
-                        stateObj.optString("trackId", "")
-                    } else {
-                        null
-                    }?.takeIf { it.isNotBlank() && it != "null" }
-
-                    val positionMs = stateObj.optLong("positionMs", 0L)
-                    val durationMs = stateObj.optLong("durationMs", 0L)
-                    val isPlaying = stateObj.optBoolean("isPlaying", false)
-                    val isBuffering = stateObj.optBoolean("isBuffering", false)
-                    val volume = stateObj.optDouble("volume", 0.8)
-                    val isLoop = stateObj.optBoolean("isLoop", false)
-                    val isShuffle = stateObj.optBoolean("isShuffle", false)
-                    val isTransferHandoff = stateObj.optBoolean("isTransferHandoff", false)
-                    val rawUpdatedAt = stateObj.optLong("updatedAt", 0L)
-                    val updatedAt = if (rawUpdatedAt > 0L) rawUpdatedAt else System.currentTimeMillis()
-
-                    val remoteState = RemotePlaybackState(
-                        activeDeviceId = activeId,
-                        trackId = trackId,
-                        positionMs = positionMs,
-                        durationMs = durationMs,
-                        isPlaying = isPlaying,
-                        isBuffering = isBuffering,
-                        volume = volume,
-                        isLoop = isLoop,
-                        isShuffle = isShuffle,
-                        isTransferHandoff = isTransferHandoff,
-                        originDeviceId = originId.ifEmpty { null },
-                        updatedAt = updatedAt
-                    )
-
-                    _remotePlaybackState.value = remoteState
-                    _activeDeviceId.value = activeId
-                    val amActive = (activeId == myDeviceId)
-                    _isActiveDevice.value = amActive
-
-                    // Ensure remote active device is present in devices list
-                    val currentDevs = _devices.value.toMutableList()
-                    if (!activeId.isNullOrBlank() && activeId != myDeviceId && currentDevs.none { it.deviceId == activeId }) {
-                        currentDevs.add(
-                            SyncedDevice(
-                                deviceId = activeId,
-                                deviceName = "Web Browser",
-                                deviceType = "desktop",
-                                isActive = true,
-                                isMe = false
-                            )
-                        )
-                    }
-
-                    _devices.value = currentDevs.map { d ->
-                        d.copy(isActive = d.deviceId == activeId)
-                    }
-
-                    Log.d(TAG, "PLAYBACK_STATE_CHANGED: activeId=$activeId (amActive=$amActive), trackId=$trackId, isPlaying=$isPlaying, pos=$positionMs")
-
-                    if (!activeId.isNullOrBlank() && activeId != myDeviceId) {
-                        try {
-                            onOtherDeviceActiveCallback?.invoke(activeId, remoteState)
-                        } catch (e: Exception) {
-                            Log.e(TAG, "Error in onOtherDeviceActiveCallback", e)
-                        }
-                    }
-                    try {
-                        onPlaybackStateReceived?.invoke(remoteState)
-                    } catch (e: Exception) {
-                        Log.e(TAG, "Error in onPlaybackStateReceived", e)
-                    }
-                } catch (e: Exception) {
-                    Log.e(TAG, "Error parsing PLAYBACK_STATE_CHANGED", e)
-                }
+                handlePlaybackStateChanged(args.firstOrNull() as? JSONObject)
             }
 
             s.on("POSITION_SYNC") { args ->
@@ -483,17 +430,39 @@ class DeviceSyncManager(
         }
     }
 
+    private fun clearPendingTransfer(cancelTimeout: Boolean = true) {
+        if (cancelTimeout) {
+            transferTimeoutJob?.cancel()
+        }
+        transferTimeoutJob = null
+        pendingTransferTargetId = null
+        pendingTransferAttemptId = null
+        pendingTransferTrackId = null
+        pendingTransferPositionMs = null
+        pendingTransferDurationMs = null
+        pendingTransferWasActive = false
+        pendingTransferPreviousActiveDeviceId = null
+    }
+
     fun transferPlayback(
         targetDeviceId: String,
         positionMs: Long? = null,
         durationMs: Long? = null,
         trackId: String? = null
     ) {
+        var attemptId: String? = null
         try {
+            transferTimeoutJob?.cancel()
+            transferTimeoutJob = null
+            _transferFailure.value = null
+
+            val currentAttemptId = "$myDeviceId-${++pendingTransferCorrelationId}-${UUID.randomUUID()}"
+            attemptId = currentAttemptId
             val currentTrack = trackId ?: _remotePlaybackState.value?.trackId
             val payload = JSONObject().apply {
                 put("targetDeviceId", targetDeviceId)
                 put("originDeviceId", myDeviceId)
+                put("attemptId", currentAttemptId)
                 put("playImmediately", true)
                 if (!currentTrack.isNullOrBlank()) {
                     put("trackId", currentTrack)
@@ -501,51 +470,80 @@ class DeviceSyncManager(
                 if (positionMs != null && positionMs >= 0) put("positionMs", positionMs)
                 if (durationMs != null && durationMs > 0) put("durationMs", durationMs)
             }
-            socket?.emit("TRANSFER_PLAYBACK", payload)
 
-            // Immediately send remote control "play" to target device so it starts playback without pausing and waiting for manual play
-            if (targetDeviceId != myDeviceId) {
-                sendRemoteControl("play", targetDeviceId = targetDeviceId)
-            }
+            if (targetDeviceId == myDeviceId) {
+                // Claiming local playback
+                clearPendingTransfer(cancelTimeout = false)
+                _activeDeviceId.value = myDeviceId
+                _isActiveDevice.value = true
+                _devices.value = _devices.value.map { d ->
+                    d.copy(isActive = d.deviceId == myDeviceId)
+                }
 
-            val isBecomingActive = (targetDeviceId == myDeviceId)
-            _activeDeviceId.value = targetDeviceId
-            _isActiveDevice.value = isBecomingActive
-            _devices.value = _devices.value.map { d ->
-                d.copy(isActive = d.deviceId == targetDeviceId)
-            }
+                val current = _remotePlaybackState.value
+                val newState = current?.copy(
+                    activeDeviceId = myDeviceId,
+                    trackId = currentTrack ?: current.trackId,
+                    positionMs = positionMs ?: current.positionMs,
+                    durationMs = durationMs ?: current.durationMs,
+                    isPlaying = true,
+                    isTransferHandoff = false,
+                    originDeviceId = myDeviceId,
+                    updatedAt = System.currentTimeMillis()
+                ) ?: RemotePlaybackState(
+                    activeDeviceId = myDeviceId,
+                    trackId = currentTrack,
+                    positionMs = positionMs ?: 0L,
+                    durationMs = durationMs ?: 0L,
+                    isPlaying = true,
+                    originDeviceId = myDeviceId,
+                    updatedAt = System.currentTimeMillis()
+                )
+                _remotePlaybackState.value = newState
 
-            val current = _remotePlaybackState.value
-            val newState = current?.copy(
-                activeDeviceId = targetDeviceId,
-                trackId = currentTrack ?: current.trackId,
-                positionMs = positionMs ?: current.positionMs,
-                durationMs = durationMs ?: current.durationMs,
-                isPlaying = true,
-                isTransferHandoff = false,
-                originDeviceId = myDeviceId,
-                updatedAt = System.currentTimeMillis()
-            ) ?: RemotePlaybackState(
-                activeDeviceId = targetDeviceId,
-                trackId = currentTrack,
-                positionMs = positionMs ?: 0L,
-                durationMs = durationMs ?: 0L,
-                isPlaying = true,
-                originDeviceId = myDeviceId,
-                updatedAt = System.currentTimeMillis()
-            )
-            _remotePlaybackState.value = newState
+                socket?.emit("TRANSFER_PLAYBACK", payload)
+            } else {
+                // Transferring to a remote target:
+                // Register pending state and timeout BEFORE emit so synchronous responses can resolve/cancel it.
+                // Do NOT eagerly set _isActiveDevice = false or invoke onOtherDeviceActiveCallback.
+                // Keep last server-confirmed ownership until confirmation or TRANSFER_FAILED.
+                pendingTransferWasActive = _isActiveDevice.value
+                pendingTransferPreviousActiveDeviceId = _activeDeviceId.value
+                pendingTransferTargetId = targetDeviceId
+                pendingTransferAttemptId = currentAttemptId
+                pendingTransferTrackId = currentTrack
+                pendingTransferPositionMs = positionMs
+                pendingTransferDurationMs = durationMs
 
-            if (!isBecomingActive) {
-                try {
-                    onOtherDeviceActiveCallback?.invoke(targetDeviceId, newState)
-                    onPlaybackStateReceived?.invoke(newState)
-                } catch (e: Exception) {
-                    Log.e(TAG, "Error notifying callbacks on transferPlayback", e)
+                transferTimeoutJob = scope.launch {
+                    delay(transferTimeoutMs)
+                    if (pendingTransferAttemptId == currentAttemptId && pendingTransferTargetId == targetDeviceId) {
+                        failPendingTransfer(
+                            targetId = targetDeviceId,
+                            errorMsg = "Transfer request timed out",
+                            retryable = true,
+                            cancelTimeout = false
+                        )
+                    }
+                }
+
+                socket?.emit("TRANSFER_PLAYBACK", payload)
+
+                // Immediately send remote control "play" to target device only if this attempt is still pending
+                if (pendingTransferAttemptId == currentAttemptId) {
+                    sendRemoteControl("play", targetDeviceId = targetDeviceId)
                 }
             }
         } catch (e: Exception) {
             Log.e(TAG, "Error transferring playback", e)
+            if (attemptId != null && pendingTransferAttemptId == attemptId) {
+                failPendingTransfer(
+                    targetId = targetDeviceId,
+                    errorMsg = e.message?.takeIf { it.isNotBlank() } ?: "Failed to transfer playback",
+                    retryable = true,
+                    cancelTimeout = true
+                )
+            }
         }
     }
 
@@ -591,11 +589,201 @@ class DeviceSyncManager(
         }
     }
 
+    private fun failPendingTransfer(
+        targetId: String,
+        errorMsg: String,
+        retryable: Boolean,
+        cancelTimeout: Boolean = true
+    ) {
+        // Restore the last server-confirmed active device state rather than forcing local ownership
+        val restoredActive = pendingTransferWasActive
+        val restoredActiveId = pendingTransferPreviousActiveDeviceId
+        _isActiveDevice.value = restoredActive
+        _activeDeviceId.value = restoredActiveId
+        _devices.value = _devices.value.map { d ->
+            d.copy(isActive = restoredActiveId != null && d.deviceId == restoredActiveId)
+        }
+
+        val retryTrack = pendingTransferTrackId
+        val retryPos = pendingTransferPositionMs
+        val retryDur = pendingTransferDurationMs
+        clearPendingTransfer(cancelTimeout = cancelTimeout)
+
+        _transferFailure.value = TransferFailureState(
+            targetDeviceId = targetId,
+            error = errorMsg,
+            retryable = retryable,
+            retryAction = {
+                clearTransferFailure()
+                transferPlayback(
+                    targetDeviceId = targetId,
+                    positionMs = retryPos,
+                    durationMs = retryDur,
+                    trackId = retryTrack
+                )
+            }
+        )
+    }
+
+    internal fun handleTransferFailed(data: JSONObject?) {
+        try {
+            val currentPendingTarget = pendingTransferTargetId ?: return
+            val eventTargetId = data?.optString("targetDeviceId", "")
+                ?.takeIf { it.isNotBlank() && it != "null" }
+            if (eventTargetId != null && eventTargetId != currentPendingTarget) {
+                Log.d(TAG, "Ignoring stale TRANSFER_FAILED for $eventTargetId (pending=$currentPendingTarget)")
+                return
+            }
+
+            val eventAttemptId = data?.optString("attemptId", "")
+                ?.takeIf { it.isNotBlank() && it != "null" }
+            if (eventAttemptId != null && eventAttemptId != pendingTransferAttemptId) {
+                Log.d(
+                    TAG,
+                    "Ignoring stale TRANSFER_FAILED for attemptId=$eventAttemptId (pending=$pendingTransferAttemptId)"
+                )
+                return
+            }
+
+            val targetId = eventTargetId ?: currentPendingTarget
+            val errorMsg = data?.optString("error", "")?.ifEmpty { null }
+                ?: "Transfer failed"
+            val retryable = data?.optBoolean("retryable", true) ?: true
+
+            Log.w(TAG, "TRANSFER_FAILED received: targetDeviceId=$targetId, attemptId=$eventAttemptId, error=$errorMsg")
+            failPendingTransfer(
+                targetId = targetId,
+                errorMsg = errorMsg,
+                retryable = retryable,
+                cancelTimeout = true
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "Error handling TRANSFER_FAILED", e)
+        }
+    }
+
+    internal fun handlePlaybackStateChanged(data: JSONObject?) {
+        try {
+            val payload = data ?: return
+            val stateObj = payload.optJSONObject("state") ?: payload
+            val originId = stateObj.optString("originDeviceId", "")
+                .takeIf { it.isNotBlank() && it != "null" } ?: ""
+            val isTransferHandoff = stateObj.optBoolean("isTransferHandoff", false)
+            // A transfer acknowledgement also goes to its requester.
+            // It carries the server's current track and must be applied.
+            if (originId == myDeviceId && !isTransferHandoff) {
+                return
+            }
+
+            val activeId = if (stateObj.has("activeDeviceId") && !stateObj.isNull("activeDeviceId")) {
+                stateObj.optString("activeDeviceId", "")
+            } else {
+                null
+            }?.takeIf { it.isNotBlank() && it != "null" }
+
+            val trackId = if (stateObj.has("trackId") && !stateObj.isNull("trackId")) {
+                stateObj.optString("trackId", "")
+            } else {
+                null
+            }?.takeIf { it.isNotBlank() && it != "null" }
+
+            val positionMs = stateObj.optLong("positionMs", 0L)
+            val durationMs = stateObj.optLong("durationMs", 0L)
+            val isPlaying = stateObj.optBoolean("isPlaying", false)
+            val isBuffering = stateObj.optBoolean("isBuffering", false)
+            val volume = stateObj.optDouble("volume", 0.8)
+            val isLoop = stateObj.optBoolean("isLoop", false)
+            val isShuffle = stateObj.optBoolean("isShuffle", false)
+            val rawUpdatedAt = stateObj.optLong("updatedAt", 0L)
+            val updatedAt = if (rawUpdatedAt > 0L) rawUpdatedAt else System.currentTimeMillis()
+
+            val replyAttemptId = stateObj.optString("attemptId", "")
+                .takeIf { it.isNotBlank() && it != "null" }
+                ?: payload.optString("attemptId", "")
+                    .takeIf { it.isNotBlank() && it != "null" }
+
+            val currentPendingTarget = pendingTransferTargetId
+            if (currentPendingTarget != null) {
+                val attemptMatches =
+                    (replyAttemptId != null && replyAttemptId == pendingTransferAttemptId) ||
+                    (replyAttemptId == null && originId == myDeviceId)
+                if (activeId != null && activeId == currentPendingTarget && isTransferHandoff && attemptMatches) {
+                    clearPendingTransfer(cancelTimeout = true)
+                    _transferFailure.value = null
+                } else {
+                    // Server confirmed an unrelated owner, ordinary untagged update, untagged handoff
+                    // from another requester, or stale attemptId while our transfer is still pending;
+                    // keep server-confirmed state authoritative so a later failure or timeout won't clobber it.
+                    pendingTransferWasActive = (activeId == myDeviceId)
+                    pendingTransferPreviousActiveDeviceId = activeId
+                }
+            }
+
+            val remoteState = RemotePlaybackState(
+                activeDeviceId = activeId,
+                trackId = trackId,
+                positionMs = positionMs,
+                durationMs = durationMs,
+                isPlaying = isPlaying,
+                isBuffering = isBuffering,
+                volume = volume,
+                isLoop = isLoop,
+                isShuffle = isShuffle,
+                isTransferHandoff = isTransferHandoff,
+                originDeviceId = originId.ifEmpty { null },
+                updatedAt = updatedAt
+            )
+
+            _remotePlaybackState.value = remoteState
+            _activeDeviceId.value = activeId
+            val amActive = (activeId == myDeviceId)
+            _isActiveDevice.value = amActive
+
+            // Ensure remote active device is present in devices list
+            val currentDevs = _devices.value.toMutableList()
+            if (!activeId.isNullOrBlank() && activeId != myDeviceId && currentDevs.none { it.deviceId == activeId }) {
+                currentDevs.add(
+                    SyncedDevice(
+                        deviceId = activeId,
+                        deviceName = "Web Browser",
+                        deviceType = "desktop",
+                        isActive = true,
+                        isMe = false
+                    )
+                )
+            }
+
+            _devices.value = currentDevs.map { d ->
+                d.copy(isActive = d.deviceId == activeId)
+            }
+
+            Log.d(TAG, "PLAYBACK_STATE_CHANGED: activeId=$activeId (amActive=$amActive), trackId=$trackId, isPlaying=$isPlaying, pos=$positionMs")
+
+            if (!activeId.isNullOrBlank() && activeId != myDeviceId) {
+                try {
+                    onOtherDeviceActiveCallback?.invoke(activeId, remoteState)
+                } catch (e: Exception) {
+                    Log.e(TAG, "Error in onOtherDeviceActiveCallback", e)
+                }
+            }
+            try {
+                onPlaybackStateReceived?.invoke(remoteState)
+            } catch (e: Exception) {
+                Log.e(TAG, "Error in onPlaybackStateReceived", e)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Error parsing PLAYBACK_STATE_CHANGED", e)
+        }
+    }
+
     fun resetSyncState() {
+        clearPendingTransfer(cancelTimeout = true)
+        pendingTransferCorrelationId = 0L
         _devices.value = emptyList()
         _activeDeviceId.value = null
         _isActiveDevice.value = false
         _remotePlaybackState.value = null
+        _transferFailure.value = null
     }
 
     @Synchronized
@@ -617,5 +805,6 @@ class DeviceSyncManager(
 
     companion object {
         private const val TAG = "DeviceSyncManager"
+        const val DEFAULT_TRANSFER_TIMEOUT_MS = 6_000L
     }
 }

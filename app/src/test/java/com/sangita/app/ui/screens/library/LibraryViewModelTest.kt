@@ -99,7 +99,8 @@ class LibraryViewModelTest {
             deviceSyncManager = null,
             connectivityObserver = connectivityObserver,
             playlistDao = playlistDao,
-            trackDao = trackDao
+            trackDao = trackDao,
+            defaultDispatcher = testDispatcher
         )
     }
 
@@ -339,5 +340,51 @@ class LibraryViewModelTest {
 
         coVerify { musicRepository.addTrackToPlaylist("pl-1", track) }
         assertEquals(true, callbackSuccess)
+    }
+
+    @Test
+    fun `debounced search filters playlists, artists, and downloaded tracks off UI thread`() = runTest {
+        playlistsFlow.value = listOf(
+            Playlist(id = "pl-1", title = "Morning Jazz", owner = "testuser", kind = PlaylistKind.PERSONAL),
+            Playlist(id = "pl-2", title = "Heavy Metal", owner = "testuser", kind = PlaylistKind.PERSONAL)
+        )
+        savedArtistsFlow.value = listOf(
+            ArtistDto(id = "a-1", name = "Miles Davis", trackCount = 5),
+            ArtistDto(id = "a-2", name = "Metallica", trackCount = 8)
+        )
+        downloadedTracksFlow.value = listOf(
+            Track(id = "d-1", title = "Blue in Green", artist = "Miles Davis", isDownloaded = true),
+            Track(id = "d-2", title = "Master of Puppets", artist = "Metallica", isDownloaded = true)
+        )
+
+        val viewModel = createViewModel()
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { viewModel.libraryPlaylists.collect() }
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { viewModel.libraryArtists.collect() }
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { viewModel.downloadedTracks.collect() }
+        advanceUntilIdle()
+
+        // Rapid typing should debounce to the final query
+        viewModel.onSearchQueryChange("M")
+        viewModel.onSearchQueryChange("Mil")
+        viewModel.onSearchQueryChange("Jazz")
+        advanceUntilIdle()
+
+        assertEquals(listOf("pl-1"), viewModel.libraryPlaylists.value.map { it.id })
+        assertTrue(viewModel.libraryArtists.value.isEmpty())
+        assertTrue(viewModel.downloadedTracks.value.isEmpty())
+
+        viewModel.onSearchQueryChange("Miles")
+        advanceUntilIdle()
+
+        assertEquals(listOf("a-1"), viewModel.libraryArtists.value.map { it.id })
+        assertEquals(listOf("d-1"), viewModel.downloadedTracks.value.map { it.id })
+
+        // Clearing query emits immediately without stale results
+        viewModel.onSearchQueryChange("")
+        advanceUntilIdle()
+
+        assertEquals(2, viewModel.libraryPlaylists.value.size)
+        assertEquals(2, viewModel.libraryArtists.value.size)
+        assertEquals(2, viewModel.downloadedTracks.value.size)
     }
 }

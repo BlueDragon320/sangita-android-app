@@ -662,6 +662,38 @@ class SangitaSyncWorker(
                         }
                     }
 
+                    SyncActionType.SAVE_PLAYLIST -> {
+                        val payload = try {
+                            SyncPayloadSerialization.json.decodeFromString<SavePlaylistPayload>(action.payloadJson)
+                        } catch (e: Exception) {
+                            SavePlaylistPayload(playlistId = action.payloadJson.trim('"', ' ', '\n', '\r'))
+                        }
+                        val response = apiService.savePlaylistToLibrary(payload.playlistId)
+                        if (response.isSuccessful) {
+                            ActionExecutionResult.Success
+                        } else {
+                            val isPermanent = response.code() in 400..499 && response.code() != 408 && response.code() != 429
+                            val err = response.errorBody()?.string() ?: "HTTP ${response.code()}"
+                            ActionExecutionResult.Failure(isPermanent = isPermanent, message = err)
+                        }
+                    }
+
+                    SyncActionType.REMOVE_SAVED_PLAYLIST -> {
+                        val payload = try {
+                            SyncPayloadSerialization.json.decodeFromString<SavePlaylistPayload>(action.payloadJson)
+                        } catch (e: Exception) {
+                            SavePlaylistPayload(playlistId = action.payloadJson.trim('"', ' ', '\n', '\r'))
+                        }
+                        val response = apiService.removePlaylistFromLibrary(payload.playlistId)
+                        if (response.isSuccessful) {
+                            ActionExecutionResult.Success
+                        } else {
+                            val isPermanent = response.code() in 400..499 && response.code() != 408 && response.code() != 429
+                            val err = response.errorBody()?.string() ?: "HTTP ${response.code()}"
+                            ActionExecutionResult.Failure(isPermanent = isPermanent, message = err)
+                        }
+                    }
+
                     // Legacy actions
                     SyncActionType.SET_FAVORITE -> {
                         val req = try {

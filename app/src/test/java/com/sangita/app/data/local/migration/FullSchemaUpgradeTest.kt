@@ -533,6 +533,26 @@ class FullSchemaUpgradeTest {
         SangitaDatabase.MIGRATION_4_5.migrate(supportDb)
 
         // -------------------------------------------------------------
+        // STEP 5 -> 6: MIGRATION_5_6
+        // - Creates catalog_tracks table and account_key index
+        // -------------------------------------------------------------
+        SangitaDatabase.MIGRATION_5_6.migrate(supportDb)
+
+        // Verify catalog_tracks table and index created by MIGRATION_5_6
+        connection.createStatement().use { stmt ->
+            stmt.executeQuery("SELECT name FROM sqlite_master WHERE type='table' AND name='catalog_tracks'").use { rs ->
+                assertTrue("catalog_tracks table must exist after MIGRATION_5_6", rs.next())
+            }
+            stmt.executeQuery("PRAGMA index_list('catalog_tracks')").use { rs ->
+                val catIndices = mutableListOf<String>()
+                while (rs.next()) {
+                    catIndices.add(rs.getString("name"))
+                }
+                assertTrue(catIndices.contains("index_catalog_tracks_account_key"))
+            }
+        }
+
+        // -------------------------------------------------------------
         // COMPREHENSIVE FINAL ASSERTIONS ON v5 DATABASE
         // -------------------------------------------------------------
 
@@ -797,6 +817,7 @@ class FullSchemaUpgradeTest {
         SangitaDatabase.MIGRATION_2_3.migrate(supportDb)
         SangitaDatabase.MIGRATION_3_4.migrate(supportDb)
         SangitaDatabase.MIGRATION_4_5.migrate(supportDb)
+        SangitaDatabase.MIGRATION_5_6.migrate(supportDb)
 
         // Verify no rows were destroyed or lost
         connection.createStatement().use { stmt ->
@@ -837,11 +858,12 @@ class FullSchemaUpgradeTest {
         createV1Schema()
         populateV1RepresentativeFixtures()
 
-        // Apply full upgrade to v5
+        // Apply full upgrade to v6
         SangitaDatabase.MIGRATION_1_2.migrate(supportDb)
         SangitaDatabase.MIGRATION_2_3.migrate(supportDb)
         SangitaDatabase.MIGRATION_3_4.migrate(supportDb)
         SangitaDatabase.MIGRATION_4_5.migrate(supportDb)
+        SangitaDatabase.MIGRATION_5_6.migrate(supportDb)
 
         connection.createStatement().use { stmt ->
             // Enqueue additional actions for a distinct authenticated user
@@ -893,6 +915,43 @@ class FullSchemaUpgradeTest {
                 assertEquals(1600020000000L, rs.getLong("created_at"))
 
                 assertFalse(rs.next())
+            }
+        }
+    }
+
+    @Test
+    fun `MIGRATION_5_6 creates catalog_tracks with composite primary key and account_key index without disturbing v5 data`() {
+        createV1Schema()
+        populateV1RepresentativeFixtures()
+        SangitaDatabase.MIGRATION_1_2.migrate(supportDb)
+        SangitaDatabase.MIGRATION_2_3.migrate(supportDb)
+        SangitaDatabase.MIGRATION_3_4.migrate(supportDb)
+        SangitaDatabase.MIGRATION_4_5.migrate(supportDb)
+
+        SangitaDatabase.MIGRATION_5_6.migrate(supportDb)
+
+        connection.createStatement().use { stmt ->
+            // Verify composite PK allows same track_id across distinct accounts
+            stmt.execute("""
+                INSERT INTO catalog_tracks (account_key, track_id, source_playlist, title, artist, album, duration_seconds, remote_url)
+                VALUES ('http://localhost:8080|alice', 'Rock/Song.mp3', 'Rock', 'Song', 'Band', 'Album', 210.0, 'http://localhost:8080/api/stream/Rock/Song.mp3')
+            """.trimIndent())
+            stmt.execute("""
+                INSERT INTO catalog_tracks (account_key, track_id, source_playlist, title, artist, album, duration_seconds, remote_url)
+                VALUES ('http://localhost:8080|bob', 'Rock/Song.mp3', 'Rock', 'Song', 'Band', 'Album', 210.0, 'http://localhost:8080/api/stream/Rock/Song.mp3')
+            """.trimIndent())
+
+            stmt.executeQuery("SELECT COUNT(*) FROM catalog_tracks WHERE account_key = 'http://localhost:8080|alice'").use { rs ->
+                assertTrue(rs.next())
+                assertEquals(1, rs.getInt(1))
+            }
+            stmt.executeQuery("SELECT COUNT(*) FROM catalog_tracks WHERE account_key = 'http://localhost:8080|bob'").use { rs ->
+                assertTrue(rs.next())
+                assertEquals(1, rs.getInt(1))
+            }
+            stmt.executeQuery("SELECT COUNT(*) FROM tracks").use { rs ->
+                assertTrue(rs.next())
+                assertEquals(4, rs.getInt(1))
             }
         }
     }

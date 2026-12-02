@@ -8,6 +8,11 @@ import com.sangita.app.domain.model.Playlist
 import com.sangita.app.domain.model.Track
 import kotlinx.coroutines.flow.Flow
 
+enum class PlaylistBookmarkStatus {
+    CONFIRMED,
+    PENDING_SYNC
+}
+
 data class ArtistAddCollectionResult(
     val addedCount: Int = 0,
     val skippedDuplicatesCount: Int = 0,
@@ -35,6 +40,8 @@ interface MusicRepository {
     suspend fun fetchArtistDetail(artistId: String): Result<ArtistDetailDto> = Result.failure(NotImplementedError())
 
     fun observeAllTracks(): Flow<List<Track>>
+    fun observeCatalogTracks(): Flow<List<Track>> = observeAllTracks()
+    suspend fun refreshCatalogTracks(): Result<Unit> = Result.success(Unit)
     fun observePlaylists(): Flow<List<Playlist>>
     fun getPlaylist(playlistKey: String): Flow<Playlist?>
     fun observeTracks(playlistKey: String): Flow<List<Track>>
@@ -60,7 +67,8 @@ interface MusicRepository {
         playlistKey: String,
         title: String? = null,
         description: String? = null,
-        isPublic: Boolean = false
+        isPublic: Boolean = false,
+        targetTitle: String? = null
     ): Result<Playlist> = Result.failure(NotImplementedError())
     suspend fun reorderPlaylistTracks(playlistKey: String, newTrackIds: List<String>): Result<Unit> = Result.success(Unit)
     suspend fun addTrackToPlaylist(playlistKey: String, track: Track): Result<Unit>
@@ -69,6 +77,11 @@ interface MusicRepository {
     // Add-to-Library Flow for Public & Shared Playlists
     suspend fun savePlaylistToLibrary(playlistId: String): Result<Unit> = Result.success(Unit)
     suspend fun removePlaylistFromLibrary(playlistId: String): Result<Unit> = Result.success(Unit)
+    suspend fun savePlaylistToLibraryStatus(playlistId: String): Result<PlaylistBookmarkStatus> =
+        savePlaylistToLibrary(playlistId).map { PlaylistBookmarkStatus.CONFIRMED }
+    suspend fun removePlaylistFromLibraryStatus(playlistId: String): Result<PlaylistBookmarkStatus> =
+        removePlaylistFromLibrary(playlistId).map { PlaylistBookmarkStatus.CONFIRMED }
+    suspend fun stageOfflinePlaylistSave(playlistId: String, isSaved: Boolean = true): Result<Unit> = Result.success(Unit)
     fun isPlaylistSaved(playlistId: String): Flow<Boolean> = kotlinx.coroutines.flow.flowOf(false)
     fun observeSavedPlaylistIds(): Flow<Set<String>> = kotlinx.coroutines.flow.flowOf(emptySet())
 
