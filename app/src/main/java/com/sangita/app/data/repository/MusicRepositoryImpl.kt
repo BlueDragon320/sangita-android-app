@@ -8,6 +8,7 @@ import androidx.room.withTransaction
 import com.sangita.app.data.local.database.SangitaDatabase
 import com.sangita.app.sync.SangitaSyncWorker
 import com.sangita.app.data.local.dao.FavoriteDao
+import com.sangita.app.data.local.dao.LyricsDao
 import com.sangita.app.data.local.dao.PlaylistDao
 import com.sangita.app.data.local.dao.SyncQueueDao
 import com.sangita.app.data.local.dao.TrackDao
@@ -25,12 +26,17 @@ import com.sangita.app.data.remote.dto.AddArtistCollectionRequest
 import com.sangita.app.data.remote.dto.ArtistDetailDto
 import com.sangita.app.data.remote.dto.ArtistDto
 import com.sangita.app.data.remote.dto.CatalogSourceDto
+import com.sangita.app.data.remote.dto.CatalogTrackDto
 import com.sangita.app.data.remote.dto.ClonePlaylistRequest
 import com.sangita.app.data.remote.dto.PlaylistDetailDto
 import com.sangita.app.data.remote.dto.PlaylistDto
 import com.sangita.app.data.remote.dto.SaveTrackRequest
+import com.sangita.app.data.remote.dto.SearchClickRequest
+import com.sangita.app.data.remote.dto.SearchEventDto
 import com.sangita.app.data.remote.dto.SetFavoriteRequest
+import com.sangita.app.data.remote.dto.UnifiedSearchResponseDto
 import com.sangita.app.domain.model.DownloadStatus
+import com.sangita.app.domain.model.LyricsSearchMatch
 import com.sangita.app.domain.model.Playlist
 import com.sangita.app.domain.model.PlaylistKind
 import com.sangita.app.domain.model.PlaylistSyncState
@@ -39,6 +45,8 @@ import com.sangita.app.domain.model.Track
 import com.sangita.app.domain.repository.ArtistAddCollectionResult
 import com.sangita.app.domain.repository.MusicRepository
 import com.sangita.app.domain.repository.PlaylistBookmarkStatus
+import com.sangita.app.domain.search.SearchEngine
+import com.sangita.app.lyrics.LrcParser
 import com.sangita.app.sync.AddTrackPayload
 import com.sangita.app.sync.ClonePlaylistPayload
 import com.sangita.app.sync.CreatePlaylistPayload
@@ -81,7 +89,8 @@ class MusicRepositoryImpl(
     private val localStorageManager: LocalStorageManager,
     private val userPreferences: UserPreferences,
     private val networkClient: NetworkClient,
-    private val externalScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val externalScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    private val lyricsDao: LyricsDao? = null
 ) : MusicRepository {
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -498,31 +507,86 @@ class MusicRepositoryImpl(
         }
     }
 
+    private fun mapCatalogDtoToEntity(
+        accountKey: String,
+        serverUrl: String,
+        dto: CatalogTrackDto
+    ): CatalogTrackEntity? {
+        val trackPath = dto.trackPath.ifBlank { dto.path }.ifBlank { dto.id }
+        if (trackPath.isBlank()) return null
+        val (fallbackTitle, fallbackArtist) = parseTrackMetadata(trackPath)
+        val sourcePlaylist = dto.source.ifBlank { trackPath.substringBeforeLast('/', "Library") }
+        return CatalogTrackEntity(
+            accountKey = accountKey,
+            trackId = trackPath,
+            sourcePlaylist = sourcePlaylist,
+            title = dto.title.ifBlank { fallbackTitle },
+            artist = dto.artist.ifBlank { fallbackArtist },
+            album = dto.album,
+            durationSeconds = dto.duration,
+            remoteUrl = "$serverUrl/api/stream/$trackPath"
+        )
+    }
+
     override suspend fun refreshCatalogTracks(): Result<Unit> = withContext(Dispatchers.IO) {
         try {
             val requestAccountKey = userPreferences.getAccountKey()
             val api = networkClient.createApiService()
             val serverUrl = userPreferences.getServerUrl().trimEnd('/')
-            val catalogResp = api.getCatalogTracks()
+            val sinceVersion = userPreferences.getCatalogVersion(requestAccountKey)
+            val savedEtag = userPreferences.getCatalogEtag(requestAccountKey)
 
+            val v2Resp = api.getCatalogTracksV2(
+                sinceVersion = sinceVersion,
+                ifNoneMatch = savedEtag
+            )
+
+            if (v2Resp.code() == 304) {
+                return@withContext Result.success(Unit)
+            }
+
+            if (v2Resp.isSuccessful && v2Resp.body() != null) {
+                val delta = v2Resp.body()!!
+                val catalogEntities = delta.tracks.mapNotNull { mapCatalogDtoToEntity(requestAccountKey, serverUrl, it) }
+                if (requestAccountKey != userPreferences.getAccountKey()) {
+                    return@withContext Result.failure(IllegalStateException("Account changed"))
+                }
+                database.withTransaction {
+                    if (requestAccountKey != userPreferences.getAccountKey()) {
+                        throw IllegalStateException("Account changed")
+                    }
+                    if (delta.fullSync || sinceVersion == null) {
+                        trackDao.clearCatalogTracksForAccount(requestAccountKey)
+                    } else if (delta.removedIds.isNotEmpty()) {
+                        delta.removedIds.chunked(500).forEach { chunk ->
+                            trackDao.deleteCatalogTracksByIds(requestAccountKey, chunk)
+                        }
+                    }
+                    if (catalogEntities.isNotEmpty()) {
+                        trackDao.insertOrReplaceCatalogTracks(catalogEntities)
+                    }
+                }
+                if (delta.catalogVersion > 0L) {
+                    userPreferences.setCatalogVersion(delta.catalogVersion, requestAccountKey)
+                }
+                val newEtag = v2Resp.headers()["ETag"]
+                if (!newEtag.isNullOrBlank()) {
+                    userPreferences.setCatalogEtag(newEtag, requestAccountKey)
+                }
+                return@withContext Result.success(Unit)
+            }
+
+            // Fallback to legacy endpoints only when /api/v2/catalog/tracks returns 404
+            if (v2Resp.code() != 404) {
+                return@withContext Result.failure(
+                    Exception("Failed to fetch catalog tracks: HTTP ${v2Resp.code()}")
+                )
+            }
+
+            val catalogResp = api.getCatalogTracks()
             val catalogEntities: List<CatalogTrackEntity> = when {
                 catalogResp.isSuccessful && catalogResp.body() != null -> {
-                    catalogResp.body()!!.tracks.mapNotNull { dto ->
-                        val trackPath = dto.trackPath.ifBlank { dto.path }.ifBlank { dto.id }
-                        if (trackPath.isBlank()) return@mapNotNull null
-                        val (fallbackTitle, fallbackArtist) = parseTrackMetadata(trackPath)
-                        val sourcePlaylist = dto.source.ifBlank { trackPath.substringBeforeLast('/', "Library") }
-                        CatalogTrackEntity(
-                            accountKey = requestAccountKey,
-                            trackId = trackPath,
-                            sourcePlaylist = sourcePlaylist,
-                            title = dto.title.ifBlank { fallbackTitle },
-                            artist = dto.artist.ifBlank { fallbackArtist },
-                            album = dto.album,
-                            durationSeconds = dto.duration,
-                            remoteUrl = "$serverUrl/api/stream/$trackPath"
-                        )
-                    }
+                    catalogResp.body()!!.tracks.mapNotNull { mapCatalogDtoToEntity(requestAccountKey, serverUrl, it) }
                 }
                 catalogResp.code() in setOf(404, 405, 501) -> {
                     val metadataResp = api.getTrackMetadata()
@@ -2273,6 +2337,142 @@ class MusicRepositoryImpl(
         }
 
         return Result.success(Unit)
+    }
+
+    override suspend fun searchCatalogTracksFts(query: String): List<Track> = withContext(Dispatchers.IO) {
+        val ftsQuery = SearchEngine.buildFtsQuery(query)
+        if (ftsQuery.isBlank()) return@withContext emptyList()
+        val accountKey = userPreferences.getAccountKey()
+        return@withContext try {
+            val catalogHits = trackDao.searchCatalogTracksFts(accountKey, ftsQuery)
+            val accountTracks = trackDao.observeTracksForAccount(accountKey).firstOrNull().orEmpty().associateBy { it.id }
+            val downloaded = trackDao.observeDownloadedTracksForAccount(accountKey).firstOrNull().orEmpty().associateBy { it.id }
+            val mergedLocal = accountTracks + downloaded
+            catalogHits.map { it.toDomain(mergedLocal[it.trackId]) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    override suspend fun searchLyricsFts(query: String): List<LyricsSearchMatch> = withContext(Dispatchers.IO) {
+        val ftsQuery = SearchEngine.buildFtsQuery(query)
+        if (ftsQuery.isBlank()) return@withContext emptyList()
+        val dao = lyricsDao ?: runCatching { database.lyricsDao() }.getOrNull() ?: return@withContext emptyList()
+        return@withContext try {
+            val hits = dao.searchLyricsFts(ftsQuery)
+            hits.map { fts ->
+                val cached = runCatching { dao.getLyrics(fts.trackId) }.getOrNull()
+                val match = LrcParser.findMatchingLine(cached?.rawLrc ?: fts.lyricsPlain, query)
+                val fallbackMeta = parseTrackMetadata(fts.trackId)
+                LyricsSearchMatch(
+                    trackId = fts.trackId,
+                    title = fts.title.ifBlank { fallbackMeta.first },
+                    artist = fts.artist.ifBlank { fallbackMeta.second },
+                    snippet = match?.first ?: fts.lyricsPlain.lines().firstOrNull { it.contains(query, ignoreCase = true) }
+                        ?: fts.lyricsPlain.take(120),
+                    startMs = match?.second ?: 0L
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    override suspend fun searchRemoteV2(
+        query: String,
+        types: String?,
+        artist: String?,
+        format: String?,
+        hasLyrics: Boolean?,
+        unplayed: Boolean?,
+        favorites: Boolean?,
+        sort: String?,
+        limit: Int?,
+        offset: Int?
+    ): UnifiedSearchResponseDto? = withContext(Dispatchers.IO) {
+        try {
+            val api = networkClient.createApiService()
+            val resp = api.searchV2(
+                query = query,
+                types = types,
+                artist = artist,
+                format = format,
+                hasLyrics = hasLyrics,
+                unplayed = unplayed,
+                favorites = favorites,
+                sort = sort,
+                limit = limit,
+                offset = offset
+            )
+            if (resp.isSuccessful) resp.body() else null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    override suspend fun reportSearchEvent(
+        query: String,
+        resultCount: Int,
+        clickedType: String?,
+        clickedId: String?
+    ) {
+        withContext(Dispatchers.IO) {
+            val trimmed = query.trim()
+            if (trimmed.isBlank()) return@withContext
+            val accountKey = userPreferences.getAccountKey()
+            var reportedDirectly = false
+            if (!clickedType.isNullOrBlank() && !clickedId.isNullOrBlank()) {
+                try {
+                    val api = networkClient.createApiService()
+                    val resp = api.reportSearchClickV2(
+                        SearchClickRequest(
+                            query = trimmed,
+                            clickedType = clickedType,
+                            clickedId = clickedId,
+                            resultCount = resultCount,
+                            clientApp = "android"
+                        )
+                    )
+                    if (resp.isSuccessful) {
+                        reportedDirectly = true
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {}
+            }
+            if (!reportedDirectly) {
+                val payload = SearchEventDto(
+                    query = trimmed,
+                    normalizedQuery = SearchEngine.normalizeSearchText(trimmed),
+                    resultCount = resultCount,
+                    clickedType = clickedType,
+                    clickedId = clickedId,
+                    clientApp = "android",
+                    timestamp = java.time.Instant.now().toString()
+                )
+                try {
+                    syncQueueDao.enqueueAction(
+                        SyncQueueEntity(
+                            accountKey = accountKey,
+                            actionType = SyncActionType.SEARCH_EVENT,
+                            payloadJson = SyncPayloadSerialization.encodeSearchEvent(payload)
+                        )
+                    )
+                    SangitaSyncWorker.enqueueOneTime(context)
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
+    override suspend fun getTrackIdsWithCachedLyrics(): Set<String> = withContext(Dispatchers.IO) {
+        val dao = lyricsDao ?: runCatching { database.lyricsDao() }.getOrNull() ?: return@withContext emptySet()
+        return@withContext runCatching { dao.getTrackIdsWithLyrics().toSet() }.getOrDefault(emptySet())
     }
 
     private fun parseTrackMetadata(path: String): Pair<String, String> {

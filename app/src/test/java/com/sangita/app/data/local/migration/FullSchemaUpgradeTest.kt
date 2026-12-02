@@ -955,4 +955,82 @@ class FullSchemaUpgradeTest {
             }
         }
     }
+
+    @Test
+    fun `step-by-step schema upgrade from v1 through v7 migrates playback_events and FTS4 virtual tables cleanly`() {
+        createV1Schema()
+        populateV1RepresentativeFixtures()
+        SangitaDatabase.MIGRATION_1_2.migrate(supportDb)
+        SangitaDatabase.MIGRATION_2_3.migrate(supportDb)
+        SangitaDatabase.MIGRATION_3_4.migrate(supportDb)
+        SangitaDatabase.MIGRATION_4_5.migrate(supportDb)
+        SangitaDatabase.MIGRATION_5_6.migrate(supportDb)
+
+        connection.createStatement().use { stmt ->
+            stmt.execute("""
+                INSERT INTO catalog_tracks (account_key, track_id, source_playlist, title, artist, album, duration_seconds, remote_url)
+                VALUES ('http://localhost:8080|alice', 'Rock/StairwayToHeaven.mp3', 'Rock Classics', 'Stairway to Heaven', 'Led Zeppelin', 'Led Zeppelin IV', 482.0, 'http://localhost:8080/api/stream/Rock/StairwayToHeaven.mp3')
+            """.trimIndent())
+        }
+
+        SangitaDatabase.MIGRATION_6_7.migrate(supportDb)
+
+        connection.createStatement().use { stmt ->
+            // 1. Pre-existing playback_events rows are preserved with v7 defaults
+            stmt.executeQuery("""
+                SELECT track_id, completion_pct, skipped, seek_count, source_context, client_app
+                FROM playback_events
+                ORDER BY id ASC
+            """.trimIndent()).use { rs ->
+                assertTrue(rs.next())
+                assertEquals("Rock/StairwayToHeaven.mp3", rs.getString("track_id"))
+                assertEquals(0.0f, rs.getFloat("completion_pct"), 0.001f)
+                assertEquals(0, rs.getInt("skipped"))
+                assertEquals(0, rs.getInt("seek_count"))
+                assertEquals("home", rs.getString("source_context"))
+                assertEquals("android", rs.getString("client_app"))
+                assertTrue(rs.next())
+                assertFalse(rs.next())
+            }
+
+            // 2. catalog_tracks_fts backfilled existing catalog_tracks and responds to FTS4 MATCH
+            stmt.executeQuery("""
+                SELECT ct.track_id
+                FROM catalog_tracks ct
+                INNER JOIN catalog_tracks_fts fts ON ct.rowid = fts.docid
+                WHERE catalog_tracks_fts MATCH 'Zeppelin*'
+            """.trimIndent()).use { rs ->
+                assertTrue("Backfilled catalog track should match FTS4 query", rs.next())
+                assertEquals("Rock/StairwayToHeaven.mp3", rs.getString("track_id"))
+            }
+
+            // 3. FTS4 triggers keep catalog_tracks_fts in sync on subsequent inserts
+            stmt.execute("""
+                INSERT INTO catalog_tracks (account_key, track_id, source_playlist, title, artist, album, duration_seconds, remote_url)
+                VALUES ('http://localhost:8080|alice', 'Indie/Kesariya.mp3', 'Hindi Hits', 'Kesariya', 'Arijit Singh', 'Brahmastra', 268.0, 'http://localhost:8080/api/stream/Indie/Kesariya.mp3')
+            """.trimIndent())
+
+            stmt.executeQuery("""
+                SELECT ct.track_id
+                FROM catalog_tracks ct
+                INNER JOIN catalog_tracks_fts fts ON ct.rowid = fts.docid
+                WHERE catalog_tracks_fts MATCH 'Arijit*'
+            """.trimIndent()).use { rs ->
+                assertTrue("Inserted catalog track must be indexed by FTS4 trigger", rs.next())
+                assertEquals("Indie/Kesariya.mp3", rs.getString("track_id"))
+            }
+
+            // 4. lyrics_fts backfilled existing lyrics_cache and responds to FTS4 MATCH
+            stmt.executeQuery("""
+                SELECT track_id, title, artist
+                FROM lyrics_fts
+                WHERE lyrics_fts MATCH 'lady*'
+            """.trimIndent()).use { rs ->
+                assertTrue("Backfilled lyrics_cache row should match FTS4 query", rs.next())
+                assertEquals("Rock/StairwayToHeaven.mp3", rs.getString("track_id"))
+                assertEquals("Stairway to Heaven", rs.getString("title"))
+                assertEquals("Led Zeppelin", rs.getString("artist"))
+            }
+        }
+    }
 }

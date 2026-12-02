@@ -118,4 +118,36 @@ object LrcParser {
         }
         return result
     }
+
+    /**
+     * Strips LRC timestamps and metadata headers to produce plain searchable lyric text.
+     */
+    fun toPlainText(rawText: String?): String {
+        if (rawText.isNullOrBlank()) return ""
+        return rawText.lines()
+            .mapNotNull { rawLine ->
+                val trimmed = rawLine.trim()
+                if (trimmed.isEmpty() || metaHeaderRegex.containsMatchIn(trimmed)) {
+                    null
+                } else {
+                    val plain = trimmed.replace(timeRegex, "").trim()
+                    plain.takeIf { it.isNotEmpty() }
+                }
+            }
+            .joinToString("\n")
+    }
+
+    /**
+     * Finds the first lyric line matching [query] along with its timestamp in milliseconds.
+     */
+    fun findMatchingLine(rawText: String?, query: String): Pair<String, Long>? {
+        if (rawText.isNullOrBlank() || query.isBlank()) return null
+        val parsed = parse("", rawText)
+        val qLower = query.trim().lowercase()
+        val matched = parsed.lines.firstOrNull { line ->
+            !line.isInstrumental && line.text.lowercase().contains(qLower)
+        } ?: return null
+        val startMs = if (matched.time >= 0.0) (matched.time * 1000.0).toLong() else 0L
+        return matched.text to startMs
+    }
 }

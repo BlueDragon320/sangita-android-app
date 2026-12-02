@@ -3,6 +3,7 @@ package com.sangita.app.sync
 import com.sangita.app.data.local.entity.SyncQueueEntity
 import com.sangita.app.data.remote.dto.ApiErrorResponseDto
 import com.sangita.app.data.remote.dto.RecordDataUsageRequest
+import com.sangita.app.data.remote.dto.SearchEventDto
 import com.sangita.app.data.remote.dto.SetFavoriteRequest
 import com.sangita.app.data.remote.dto.StatsPingRequest
 import com.sangita.app.domain.model.SyncActionType
@@ -153,6 +154,12 @@ object SyncPayloadSerialization {
     fun decodeToggleFavorite(jsonStr: String): ToggleFavoritePayload =
         json.decodeFromString(ToggleFavoritePayload.serializer(), jsonStr)
 
+    fun encodeSearchEvent(payload: SearchEventDto): String =
+        json.encodeToString(SearchEventDto.serializer(), payload)
+
+    fun decodeSearchEvent(jsonStr: String): SearchEventDto =
+        json.decodeFromString(SearchEventDto.serializer(), jsonStr)
+
     /**
      * Safely deserializes an action payload according to its [SyncActionType].
      * NEVER throws unhandled exceptions; if corrupt or invalid, returns null.
@@ -174,6 +181,7 @@ object SyncPayloadSerialization {
                 }
                 SyncActionType.PLAY_EVENT -> json.decodeFromString<StatsPingRequest>(jsonStr)
                 SyncActionType.DATA_CONSUMPTION -> json.decodeFromString<RecordDataUsageRequest>(jsonStr)
+                SyncActionType.SEARCH_EVENT -> decodeSearchEvent(jsonStr)
                 SyncActionType.SAVE_PLAYLIST, SyncActionType.REMOVE_SAVED_PLAYLIST -> json.decodeFromString<SavePlaylistPayload>(jsonStr)
             }
         } catch (_: Exception) {

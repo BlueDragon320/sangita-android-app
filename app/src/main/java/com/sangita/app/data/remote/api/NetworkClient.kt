@@ -10,8 +10,9 @@ import java.util.concurrent.TimeUnit
 
 class NetworkClient(private val userPreferences: UserPreferences) {
 
-    private val json = Json {
+    internal val json = Json {
         ignoreUnknownKeys = true
+        encodeDefaults = true
         isLenient = true
         coerceInputValues = true
     }

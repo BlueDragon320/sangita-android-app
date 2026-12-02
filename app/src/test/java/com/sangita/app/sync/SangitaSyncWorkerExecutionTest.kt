@@ -258,6 +258,10 @@ class SangitaSyncWorkerExecutionTest {
         override suspend fun saveTrack(request: com.sangita.app.data.remote.dto.SaveTrackRequest): Response<com.sangita.app.data.remote.dto.SaveActionResponseDto> = Response.success(com.sangita.app.data.remote.dto.SaveActionResponseDto())
         override suspend fun removeTrack(trackPath: String): Response<Map<String, String>> = Response.success(emptyMap())
         override suspend fun getPlaylistDetail(playlistId: String): Response<PlaylistDetailDto> = throw UnsupportedOperationException()
+        override suspend fun getCatalogTracksV2(sinceVersion: Long?, ifNoneMatch: String?): Response<com.sangita.app.data.remote.dto.CatalogDeltaResponseDto> = throw UnsupportedOperationException()
+        override suspend fun searchV2(query: String, types: String?, artist: String?, format: String?, hasLyrics: Boolean?, unplayed: Boolean?, favorites: Boolean?, sort: String?, limit: Int?, offset: Int?): Response<com.sangita.app.data.remote.dto.UnifiedSearchResponseDto> = throw UnsupportedOperationException()
+        override suspend fun searchSuggestV2(query: String): Response<com.sangita.app.data.remote.dto.SearchSuggestResponseDto> = throw UnsupportedOperationException()
+        override suspend fun reportSearchClickV2(request: com.sangita.app.data.remote.dto.SearchClickRequest): Response<Unit> = Response.success(Unit)
         override suspend fun getCatalogTracks(): Response<com.sangita.app.data.remote.dto.CatalogTracksResponseDto> = throw UnsupportedOperationException()
         override suspend fun getDurations(): Response<Map<String, Double?>> = throw UnsupportedOperationException()
         override suspend fun getTrackMetadata(): Response<Map<String, TrackMetadataDto>> = throw UnsupportedOperationException()
@@ -272,7 +276,11 @@ class SangitaSyncWorkerExecutionTest {
             addTrackToUserPlaylistHandler?.invoke(name, request) ?: Response.success(mapOf("status" to "ok"))
         override suspend fun removeTrackFromUserPlaylist(name: String, request: PlaylistTrackActionRequest): Response<Map<String, String>> = throw UnsupportedOperationException()
         override suspend fun pingStats(request: StatsPingRequest): Response<Map<String, String>> = throw UnsupportedOperationException()
+        override suspend fun postStatsBatch(request: com.sangita.app.data.remote.dto.StatsBatchRequest): Response<com.sangita.app.data.remote.dto.StatsBatchResponse> =
+            Response.success(com.sangita.app.data.remote.dto.StatsBatchResponse(accepted = request.events.size, searchAccepted = request.searchEvents.size))
+        override suspend fun getMeStats(): Response<UserStatsResponse> = throw UnsupportedOperationException()
         override suspend fun getUserStats(): Response<UserStatsResponse> = throw UnsupportedOperationException()
+        override suspend fun getAdminSystem(): Response<com.sangita.app.data.remote.dto.AdminSystemResponseDto> = throw UnsupportedOperationException()
         override suspend fun getDataUsage(): Response<DataUsageResponse> = throw UnsupportedOperationException()
         override suspend fun recordDataUsage(request: RecordDataUsageRequest): Response<Map<String, String>> = throw UnsupportedOperationException()
     }

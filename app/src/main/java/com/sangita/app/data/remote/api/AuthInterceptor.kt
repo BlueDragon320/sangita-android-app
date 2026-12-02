@@ -11,6 +11,7 @@ class AuthInterceptor(private val userPreferences: UserPreferences) : Intercepto
 
         val requestBuilder = original.newBuilder()
             .header("User-Agent", "Sangita-Android-Native/1.0.0")
+            .header("X-Client-App", "android")
 
         if (!requestToken.isNullOrBlank()) {
             requestBuilder.header("Authorization", "Bearer $requestToken")

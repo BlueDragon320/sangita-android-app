@@ -156,6 +156,7 @@ class ArtistDetailViewModel(
         val allTracks = _uiState.value.artist?.tracks?.map { it.toTrack(artistName) }
             ?: listOf(track.toTrack(artistName))
         val targetTrack = track.toTrack(artistName)
+        playbackController.setSourceContext(PlaybackController.SOURCE_ARTIST)
         playbackController.playTrack(targetTrack, allTracks)
     }
 
@@ -163,6 +164,7 @@ class ArtistDetailViewModel(
         val artistName = _uiState.value.artist?.name.orEmpty()
         val tracks = _uiState.value.artist?.tracks?.map { it.toTrack(artistName) } ?: emptyList()
         if (tracks.isNotEmpty()) {
+            playbackController.setSourceContext(PlaybackController.SOURCE_ARTIST)
             playbackController.playTrack(tracks.first(), tracks)
         }
     }
@@ -172,6 +174,7 @@ class ArtistDetailViewModel(
         val tracks = _uiState.value.artist?.tracks?.map { it.toTrack(artistName) } ?: emptyList()
         if (tracks.isNotEmpty()) {
             val shuffled = tracks.shuffled()
+            playbackController.setSourceContext(PlaybackController.SOURCE_ARTIST)
             playbackController.playTrack(shuffled.first(), shuffled)
         }
     }

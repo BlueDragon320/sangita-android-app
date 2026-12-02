@@ -632,12 +632,28 @@ fun HomeScreen(
                             }
                         }
 
-                        // Fine divider between Listening Overview and Top 10
+                        // Fine divider between Listening Overview and Next Section
                         HorizontalDivider(
                             color = colors.border,
                             thickness = 1.dp,
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
                         )
+                    }
+
+                    // 3b. READ-ONLY ADMIN SUMMARY CARD (visible only to admin role)
+                    val adminSystem = uiState.adminSystem
+                    if (uiState.isAdmin && adminSystem != null) {
+                        item(contentType = "admin_summary") {
+                            AdminSummaryCard(
+                                adminSystem = adminSystem,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                            )
+                            HorizontalDivider(
+                                color = colors.border,
+                                thickness = 1.dp,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
+                            )
+                        }
                     }
 
                     // 4. YOUR PLAYLISTS SHELF
@@ -1066,6 +1082,136 @@ fun HomeScreen(
                         }
                     }
                 }
+            )
+        }
+    }
+}
+
+@Composable
+private fun AdminSummaryCard(
+    adminSystem: com.sangita.app.data.remote.dto.AdminSystemResponseDto,
+    modifier: Modifier = Modifier
+) {
+    val colors = SangitaThemeColors.current
+    val ramUsedGb = adminSystem.effectiveRamUsedGb
+    val ramTotalGb = adminSystem.effectiveRamTotalGb
+    val redisLabel = if (adminSystem.redis.connected) "Redis OK" else "Redis ${adminSystem.redis.status}"
+    val dbMb = adminSystem.database.totalBytes / (1024.0 * 1024.0)
+
+    Card(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(containerColor = colors.card),
+        border = androidx.compose.foundation.BorderStroke(1.dp, colors.border)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "Admin Summary",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = colors.textPrimary,
+                    fontSize = 15.sp,
+                    modifier = Modifier.semantics { heading() }
+                )
+                Text(
+                    text = "Read-only",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.accent,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 11.sp
+                )
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Live Sessions",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textSecondary,
+                        fontSize = 11.sp
+                    )
+                    Text(
+                        text = "${adminSystem.effectiveLiveSessions}",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = colors.textPrimary,
+                        fontSize = 15.sp
+                    )
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Today's Plays",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textSecondary,
+                        fontSize = 11.sp
+                    )
+                    Text(
+                        text = "${adminSystem.effectiveTodayPlays}",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = colors.textPrimary,
+                        fontSize = 15.sp
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Server CPU (${adminSystem.cpu.cores}c)",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textSecondary,
+                        fontSize = 11.sp
+                    )
+                    Text(
+                        text = "${"%.1f".format(adminSystem.effectiveCpuPct)}%",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = colors.textPrimary,
+                        fontSize = 14.sp
+                    )
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Server RAM",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textSecondary,
+                        fontSize = 11.sp
+                    )
+                    Text(
+                        text = "${"%.1f".format(ramUsedGb)}/${"%.1f".format(ramTotalGb)} GB (${adminSystem.effectiveRamPct.toInt()}%)",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = colors.textPrimary,
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "$redisLabel • DB ${"%.1f".format(dbMb)} MB • Lyrics queue: ${adminSystem.lyricsWorker.queued}",
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.textMuted,
+                fontSize = 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }

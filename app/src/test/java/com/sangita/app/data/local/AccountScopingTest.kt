@@ -1273,6 +1273,10 @@ class AccountScopingTest {
             )
             every { mockTrackDao.observeDownloadedTracksForAccount(accountB) } returns flowOf(emptyList())
 
+            coEvery { mockApi.getCatalogTracksV2(any(), any()) } returns retrofit2.Response.error(
+                404,
+                "{}".toResponseBody()
+            )
             coEvery { mockApi.getCatalogTracks() } returns retrofit2.Response.success(
                 CatalogTracksResponseDto(
                     tracks = listOf(
@@ -1497,7 +1501,8 @@ class AccountScopingTest {
             every { mockTrackDao.observeTracksForAccount(any()) } returns flowOf(emptyList())
             every { mockTrackDao.observeDownloadedTracksForAccount(any()) } returns flowOf(emptyList())
 
-            // Legacy server returns 404 for /api/tracks
+            // Legacy server returns 404 for /api/v2/catalog/tracks and /api/tracks
+            coEvery { mockApi.getCatalogTracksV2(any(), any()) } returns Response.error(404, "{}".toResponseBody())
             coEvery { mockApi.getCatalogTracks() } returns Response.error(404, "{}".toResponseBody())
 
             // 1. Authorized metadata contains ONLY Bob's folder, while /api/durations leaks Alice's private path

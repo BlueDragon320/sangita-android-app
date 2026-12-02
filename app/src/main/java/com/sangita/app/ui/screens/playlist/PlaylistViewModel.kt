@@ -236,6 +236,7 @@ class PlaylistViewModel(
     fun playTrack(track: Track) {
         if (!track.isAvailable) return
         val availableTracks = tracks.value.filter { it.isAvailable }
+        playbackController?.setSourceContext(PlaybackController.SOURCE_PLAYLIST)
         playbackController?.playTrack(track, availableTracks)
         onPlayTracksListener?.invoke(track, availableTracks)
     }
@@ -247,6 +248,7 @@ class PlaylistViewModel(
     fun playAll() {
         val availableTracks = tracks.value.filter { it.isAvailable }
         if (availableTracks.isNotEmpty()) {
+            playbackController?.setSourceContext(PlaybackController.SOURCE_PLAYLIST)
             playbackController?.playTrack(availableTracks.first(), availableTracks)
             onPlayTracksListener?.invoke(availableTracks.first(), availableTracks)
         }
@@ -255,6 +257,7 @@ class PlaylistViewModel(
     fun shufflePlay() {
         val availableTracks = tracks.value.filter { it.isAvailable }.shuffled()
         if (availableTracks.isNotEmpty()) {
+            playbackController?.setSourceContext(PlaybackController.SOURCE_PLAYLIST)
             playbackController?.playTrack(availableTracks.first(), availableTracks)
             onPlayTracksListener?.invoke(availableTracks.first(), availableTracks)
         }

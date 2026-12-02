@@ -32,6 +32,10 @@ open class UserPreferences(context: Context? = null) {
     val savedPlaylistIdsFlow: StateFlow<Set<String>> = _savedPlaylistIdsFlow.asStateFlow()
 
     private var _defaultAccountMigrated: Boolean = false
+    private var _inMemoryRole: String = "user"
+    private val inMemoryCatalogVersions = mutableMapOf<String, Long>()
+    private val inMemoryCatalogEtags = mutableMapOf<String, String>()
+    private val inMemoryRecentSearches = mutableMapOf<String, List<String>>()
 
     init {
         _defaultAccountMigrated = prefs?.getBoolean(KEY_DEFAULT_ACCOUNT_MIGRATED, false) ?: false
@@ -101,10 +105,11 @@ open class UserPreferences(context: Context? = null) {
     }.distinctUntilChanged()
 
     open fun getRole(): String {
-        return prefs?.getString(KEY_ROLE, "user") ?: "user"
+        return prefs?.getString(KEY_ROLE, "user") ?: _inMemoryRole
     }
 
     open fun setRole(role: String) {
+        _inMemoryRole = role
         prefs?.edit()?.putString(KEY_ROLE, role)?.apply()
     }
 
@@ -161,6 +166,64 @@ open class UserPreferences(context: Context? = null) {
         _defaultAccountMigrated = migrated
     }
 
+    open fun getCatalogVersion(accountKey: String = getAccountKey()): Long? {
+        if (prefs == null) return inMemoryCatalogVersions[accountKey]
+        val key = "$KEY_CATALOG_VERSION_PREFIX$accountKey"
+        return if (prefs.contains(key)) prefs.getLong(key, 0L) else null
+    }
+
+    open fun setCatalogVersion(version: Long?, accountKey: String = getAccountKey()) {
+        val key = "$KEY_CATALOG_VERSION_PREFIX$accountKey"
+        if (version == null) {
+            inMemoryCatalogVersions.remove(accountKey)
+            prefs?.edit()?.remove(key)?.apply()
+        } else {
+            inMemoryCatalogVersions[accountKey] = version
+            prefs?.edit()?.putLong(key, version)?.apply()
+        }
+    }
+
+    open fun getCatalogEtag(accountKey: String = getAccountKey()): String? {
+        if (prefs == null) return inMemoryCatalogEtags[accountKey]
+        return prefs.getString("$KEY_CATALOG_ETAG_PREFIX$accountKey", null)
+    }
+
+    open fun setCatalogEtag(etag: String?, accountKey: String = getAccountKey()) {
+        val key = "$KEY_CATALOG_ETAG_PREFIX$accountKey"
+        if (etag.isNullOrBlank()) {
+            inMemoryCatalogEtags.remove(accountKey)
+            prefs?.edit()?.remove(key)?.apply()
+        } else {
+            inMemoryCatalogEtags[accountKey] = etag
+            prefs?.edit()?.putString(key, etag)?.apply()
+        }
+    }
+
+    open fun getRecentSearches(accountKey: String = getAccountKey()): List<String> {
+        if (prefs == null) return inMemoryRecentSearches[accountKey].orEmpty()
+        val raw = prefs.getString("$KEY_RECENT_SEARCHES_PREFIX$accountKey", null) ?: return emptyList()
+        return raw.split(RECENT_SEARCH_DELIMITER).filter { it.isNotBlank() }
+    }
+
+    open fun addRecentSearch(query: String, accountKey: String = getAccountKey(), maxEntries: Int = 10) {
+        val trimmed = query.trim()
+        if (trimmed.isBlank()) return
+        val updated = buildList {
+            add(trimmed)
+            addAll(getRecentSearches(accountKey).filterNot { it.equals(trimmed, ignoreCase = true) })
+        }.take(maxEntries)
+        inMemoryRecentSearches[accountKey] = updated
+        prefs?.edit()?.putString(
+            "$KEY_RECENT_SEARCHES_PREFIX$accountKey",
+            updated.joinToString(RECENT_SEARCH_DELIMITER)
+        )?.apply()
+    }
+
+    open fun clearRecentSearches(accountKey: String = getAccountKey()) {
+        inMemoryRecentSearches.remove(accountKey)
+        prefs?.edit()?.remove("$KEY_RECENT_SEARCHES_PREFIX$accountKey")?.apply()
+    }
+
     open fun clearAuth() {
         prefs?.edit()
             ?.remove(KEY_TOKEN)
@@ -170,6 +233,7 @@ open class UserPreferences(context: Context? = null) {
             ?.apply()
         _tokenFlow.value = null
         _usernameFlow.value = null
+        _inMemoryRole = "user"
         _savedPlaylistIdsFlow.value = emptySet()
     }
 
@@ -212,6 +276,10 @@ open class UserPreferences(context: Context? = null) {
         private const val KEY_LYRICS_THEME = "lyrics_theme"
         private const val KEY_SAVED_PLAYLISTS = "saved_playlist_ids"
         private const val KEY_DEFAULT_ACCOUNT_MIGRATED = "default_account_migrated"
+        private const val KEY_CATALOG_VERSION_PREFIX = "catalog_version_"
+        private const val KEY_CATALOG_ETAG_PREFIX = "catalog_etag_"
+        private const val KEY_RECENT_SEARCHES_PREFIX = "recent_searches_"
+        private const val RECENT_SEARCH_DELIMITER = "\u001F"
 
         const val THEME_AMOLED = "amoled"
         const val THEME_DARK = "dark"

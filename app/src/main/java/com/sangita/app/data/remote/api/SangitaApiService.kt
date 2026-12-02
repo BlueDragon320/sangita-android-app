@@ -3,9 +3,11 @@ package com.sangita.app.data.remote.api
 import com.sangita.app.data.remote.dto.AddArtistCollectionRequest
 import com.sangita.app.data.remote.dto.AddTrackRequest
 import com.sangita.app.data.remote.dto.AddTrackResponseDto
+import com.sangita.app.data.remote.dto.AdminSystemResponseDto
 import com.sangita.app.data.remote.dto.ArtistAddCollectionResponseDto
 import com.sangita.app.data.remote.dto.ArtistDetailDto
 import com.sangita.app.data.remote.dto.ArtistsResponseDto
+import com.sangita.app.data.remote.dto.CatalogDeltaResponseDto
 import com.sangita.app.data.remote.dto.CatalogTracksResponseDto
 import com.sangita.app.data.remote.dto.ClonePlaylistRequest
 import com.sangita.app.data.remote.dto.CreatePlaylistRequest
@@ -26,12 +28,17 @@ import com.sangita.app.data.remote.dto.PlaylistTrackActionRequest
 import com.sangita.app.data.remote.dto.RecordDataUsageRequest
 import com.sangita.app.data.remote.dto.RemoveTrackResponseDto
 import com.sangita.app.data.remote.dto.SaveTrackRequest
+import com.sangita.app.data.remote.dto.SearchClickRequest
+import com.sangita.app.data.remote.dto.SearchSuggestResponseDto
 import com.sangita.app.data.remote.dto.SourcesResponseDto
+import com.sangita.app.data.remote.dto.StatsBatchRequest
+import com.sangita.app.data.remote.dto.StatsBatchResponse
 import com.sangita.app.data.remote.dto.StatsPingRequest
 import com.sangita.app.data.remote.dto.SetFavoriteRequest
 import com.sangita.app.data.remote.dto.TrackMetadataDto
 import com.sangita.app.data.remote.dto.ToggleFavoriteRequest
 import com.sangita.app.data.remote.dto.ToggleFavoriteResponse
+import com.sangita.app.data.remote.dto.UnifiedSearchResponseDto
 import com.sangita.app.data.remote.dto.UpdatePlaylistRequest
 import com.sangita.app.data.remote.dto.UserPlaylistsResponse
 import com.sangita.app.data.remote.dto.UserStatsResponse
@@ -40,6 +47,7 @@ import retrofit2.Response
 import retrofit2.http.Body
 import retrofit2.http.DELETE
 import retrofit2.http.GET
+import retrofit2.http.Header
 import retrofit2.http.POST
 import retrofit2.http.PUT
 import retrofit2.http.Path
@@ -126,6 +134,34 @@ interface SangitaApiService {
         @Query("track_path") trackPath: String
     ): Response<RemoveTrackResponseDto>
 
+    @GET("api/v2/catalog/tracks")
+    suspend fun getCatalogTracksV2(
+        @Query("since_version") sinceVersion: Long? = null,
+        @Header("If-None-Match") ifNoneMatch: String? = null
+    ): Response<CatalogDeltaResponseDto>
+
+    @GET("api/v2/search")
+    suspend fun searchV2(
+        @Query("q") query: String,
+        @Query("types") types: String? = null,
+        @Query("artist") artist: String? = null,
+        @Query("format") format: String? = null,
+        @Query("has_lyrics") hasLyrics: Boolean? = null,
+        @Query("unplayed") unplayed: Boolean? = null,
+        @Query("favorites") favorites: Boolean? = null,
+        @Query("sort") sort: String? = null,
+        @Query("limit") limit: Int? = null,
+        @Query("offset") offset: Int? = null
+    ): Response<UnifiedSearchResponseDto>
+
+    @GET("api/v2/search/suggest")
+    suspend fun searchSuggestV2(
+        @Query("q") query: String
+    ): Response<SearchSuggestResponseDto>
+
+    @POST("api/v2/search/click")
+    suspend fun reportSearchClickV2(@Body request: SearchClickRequest): Response<Unit>
+
     @GET("/api/tracks")
     suspend fun getCatalogTracks(): Response<CatalogTracksResponseDto>
 
@@ -199,8 +235,17 @@ interface SangitaApiService {
     @POST("/api/stats/ping")
     suspend fun pingStats(@Body request: StatsPingRequest): Response<Map<String, String>>
 
+    @POST("api/stats/batch")
+    suspend fun postStatsBatch(@Body request: StatsBatchRequest): Response<StatsBatchResponse>
+
+    @GET("api/me/stats")
+    suspend fun getMeStats(): Response<UserStatsResponse>
+
     @GET("/api/user/stats")
     suspend fun getUserStats(): Response<UserStatsResponse>
+
+    @GET("api/admin/system")
+    suspend fun getAdminSystem(): Response<AdminSystemResponseDto>
 
     @GET("/api/user/data-usage")
     suspend fun getDataUsage(): Response<DataUsageResponse>

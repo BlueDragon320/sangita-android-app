@@ -4,6 +4,8 @@ import com.sangita.app.data.remote.dto.ArtistDetailDto
 import com.sangita.app.data.remote.dto.ArtistDto
 import com.sangita.app.data.remote.dto.CatalogSourceDto
 import com.sangita.app.data.remote.dto.PlaylistDetailDto
+import com.sangita.app.data.remote.dto.UnifiedSearchResponseDto
+import com.sangita.app.domain.model.LyricsSearchMatch
 import com.sangita.app.domain.model.Playlist
 import com.sangita.app.domain.model.Track
 import kotlinx.coroutines.flow.Flow
@@ -49,6 +51,27 @@ interface MusicRepository {
     fun observeFavoriteTracks(): Flow<List<Track>> = kotlinx.coroutines.flow.emptyFlow()
     fun observeDownloadedTracks(): Flow<List<Track>>
     fun searchTracks(query: String): Flow<List<Track>> = kotlinx.coroutines.flow.emptyFlow()
+    suspend fun searchCatalogTracksFts(query: String): List<Track> = emptyList()
+    suspend fun searchLyricsFts(query: String): List<LyricsSearchMatch> = emptyList()
+    suspend fun searchRemoteV2(
+        query: String,
+        types: String? = "track,artist,playlist,lyrics",
+        artist: String? = null,
+        format: String? = null,
+        hasLyrics: Boolean? = null,
+        unplayed: Boolean? = null,
+        favorites: Boolean? = null,
+        sort: String? = "relevance",
+        limit: Int? = 30,
+        offset: Int? = 0
+    ): UnifiedSearchResponseDto? = null
+    suspend fun reportSearchEvent(
+        query: String,
+        resultCount: Int,
+        clickedType: String? = null,
+        clickedId: String? = null
+    ) {}
+    suspend fun getTrackIdsWithCachedLyrics(): Set<String> = emptySet()
 
     suspend fun toggleFavorite(track: Track): Result<Boolean>
     suspend fun createPlaylist(title: String, description: String? = null, isPublic: Boolean = false): Result<Playlist>

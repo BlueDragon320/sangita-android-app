@@ -28,15 +28,21 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.CloudOff
+import androidx.compose.material.icons.filled.DownloadDone
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Explore
+import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Lyrics
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Public
@@ -48,6 +54,10 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -55,11 +65,14 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -75,6 +88,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -82,6 +96,7 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.sangita.app.data.remote.dto.ArtistDto
+import com.sangita.app.domain.model.LyricsSearchMatch
 import com.sangita.app.domain.model.Playlist
 import com.sangita.app.domain.model.Track
 import com.sangita.app.ui.components.MiniPlayer
@@ -175,8 +190,35 @@ fun DiscoverScreen(
                 DiscoverSearchBar(
                     searchQuery = uiState.searchQuery,
                     onSearchQueryChange = viewModel::onSearchQueryChange,
+                    onSubmitSearch = viewModel::submitSearchQuery,
                     colors = colors
                 )
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                // Filter Chips (Downloaded Only, Favorites, Has Lyrics, Artist)
+                DiscoverFilterChipsRow(
+                    downloadedOnly = uiState.downloadedOnly,
+                    favoritesOnly = uiState.favoritesOnly,
+                    hasLyricsOnly = uiState.hasLyricsOnly,
+                    selectedArtistName = uiState.selectedArtistName,
+                    availableArtists = uiState.availableArtistsForFilter,
+                    onToggleDownloaded = viewModel::toggleDownloadedOnly,
+                    onToggleFavorites = viewModel::toggleFavoritesOnly,
+                    onToggleHasLyrics = viewModel::toggleHasLyricsOnly,
+                    onSelectArtist = viewModel::selectArtistFilter,
+                    colors = colors
+                )
+
+                // Recent Search History Strip
+                if (uiState.recentSearches.isNotEmpty() && uiState.searchQuery.isBlank()) {
+                    RecentSearchHistoryStrip(
+                        recentSearches = uiState.recentSearches,
+                        onSelectQuery = viewModel::selectRecentSearch,
+                        onClearHistory = viewModel::clearRecentSearches,
+                        colors = colors
+                    )
+                }
 
                 // Offline Notice Banner
                 AnimatedVisibility(
@@ -268,7 +310,7 @@ fun DiscoverScreen(
                 }
 
                 // Empty State when Search yields no results
-                uiState.searchQuery.isNotBlank() && uiState.artists.isEmpty() && uiState.folderPlaylists.isEmpty() && uiState.communityPlaylists.isEmpty() && uiState.tracks.isEmpty() -> {
+                uiState.searchQuery.isNotBlank() && uiState.artists.isEmpty() && uiState.folderPlaylists.isEmpty() && uiState.communityPlaylists.isEmpty() && uiState.tracks.isEmpty() && uiState.lyricsMatches.isEmpty() -> {
                     DiscoverEmptySearchState(
                         query = uiState.searchQuery,
                         colors = colors
@@ -277,6 +319,7 @@ fun DiscoverScreen(
 
                 // Empty State when catalog is completely empty
                 !uiState.isLoading && uiState.errorMessage == null && uiState.searchQuery.isBlank() &&
+                    !uiState.downloadedOnly && !uiState.favoritesOnly && !uiState.hasLyricsOnly && uiState.selectedArtistName == null &&
                     uiState.artists.isEmpty() && uiState.folderPlaylists.isEmpty() && uiState.communityPlaylists.isEmpty() && uiState.tracks.isEmpty() -> {
                     DiscoverEmptyCatalogState(
                         onRefresh = viewModel::refresh,
@@ -384,8 +427,13 @@ fun DiscoverScreen(
                             }
                         }
 
-                        // Section 4: Songs (when searching - displayed AFTER Artists and Playlists)
-                        if (uiState.searchQuery.isNotBlank() && uiState.tracks.isNotEmpty()) {
+                        // Section 4: Songs (when searching or filtering - displayed AFTER Artists and Playlists)
+                        val showTracks = (uiState.searchQuery.isNotBlank() ||
+                            uiState.downloadedOnly ||
+                            uiState.favoritesOnly ||
+                            uiState.hasLyricsOnly ||
+                            !uiState.selectedArtistName.isNullOrBlank()) && uiState.tracks.isNotEmpty()
+                        if (showTracks) {
                             item(key = "section_songs_header") {
                                 SectionHeader(
                                     title = "Songs",
@@ -410,6 +458,32 @@ fun DiscoverScreen(
                                 Spacer(modifier = Modifier.height(20.dp))
                             }
                         }
+
+                        // Section 5: Lyrics Matches ("Search by Line")
+                        if (uiState.searchQuery.isNotBlank() && uiState.lyricsMatches.isNotEmpty()) {
+                            item(key = "section_lyrics_header") {
+                                SectionHeader(
+                                    title = "Lyrics Matches",
+                                    subtitle = "Tap a line to jump straight to that moment",
+                                    count = uiState.lyricsMatches.size,
+                                    colors = colors
+                                )
+                            }
+                            items(
+                                items = uiState.lyricsMatches,
+                                key = { "lyrics_${it.trackId}_${it.startMs}" }
+                            ) { match ->
+                                LyricsMatchItem(
+                                    match = match,
+                                    onClick = { viewModel.playLyricsMatch(match) },
+                                    colors = colors,
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                                )
+                            }
+                            item(key = "section_lyrics_spacer") {
+                                Spacer(modifier = Modifier.height(20.dp))
+                            }
+                        }
                     }
                 }
             }
@@ -421,6 +495,7 @@ fun DiscoverScreen(
 private fun DiscoverSearchBar(
     searchQuery: String,
     onSearchQueryChange: (String) -> Unit,
+    onSubmitSearch: () -> Unit = {},
     colors: SangitaColors
 ) {
     Row(
@@ -446,7 +521,7 @@ private fun DiscoverSearchBar(
         ) {
             if (searchQuery.isEmpty()) {
                 Text(
-                    text = "Search songs, artists, playlists...",
+                    text = "Search songs, artists, playlists, lyrics...",
                     style = MaterialTheme.typography.bodyMedium,
                     color = colors.textMuted,
                     fontSize = 14.sp
@@ -456,6 +531,8 @@ private fun DiscoverSearchBar(
                 value = searchQuery,
                 onValueChange = onSearchQueryChange,
                 singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { onSubmitSearch() }),
                 textStyle = TextStyle(
                     color = colors.textPrimary,
                     fontSize = 14.sp,
@@ -479,6 +556,282 @@ private fun DiscoverSearchBar(
                     contentDescription = "Clear search",
                     tint = colors.textMuted,
                     modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DiscoverFilterChipsRow(
+    downloadedOnly: Boolean,
+    favoritesOnly: Boolean,
+    hasLyricsOnly: Boolean,
+    selectedArtistName: String?,
+    availableArtists: List<ArtistDto>,
+    onToggleDownloaded: () -> Unit,
+    onToggleFavorites: () -> Unit,
+    onToggleHasLyrics: () -> Unit,
+    onSelectArtist: (String?) -> Unit,
+    colors: SangitaColors
+) {
+    var artistMenuExpanded by remember { mutableStateOf(false) }
+
+    LazyRow(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        item {
+            FilterChip(
+                selected = downloadedOnly,
+                onClick = onToggleDownloaded,
+                label = { Text("Downloaded Only", fontSize = 12.sp) },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Default.DownloadDone,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                },
+                colors = FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = colors.accent.copy(alpha = 0.2f),
+                    selectedLabelColor = colors.accent,
+                    selectedLeadingIconColor = colors.accent
+                )
+            )
+        }
+        item {
+            FilterChip(
+                selected = favoritesOnly,
+                onClick = onToggleFavorites,
+                label = { Text("Favorites", fontSize = 12.sp) },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Default.Favorite,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                },
+                colors = FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = colors.accent.copy(alpha = 0.2f),
+                    selectedLabelColor = colors.accent,
+                    selectedLeadingIconColor = colors.accent
+                )
+            )
+        }
+        item {
+            FilterChip(
+                selected = hasLyricsOnly,
+                onClick = onToggleHasLyrics,
+                label = { Text("Has Lyrics", fontSize = 12.sp) },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Default.Lyrics,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                },
+                colors = FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = colors.accent.copy(alpha = 0.2f),
+                    selectedLabelColor = colors.accent,
+                    selectedLeadingIconColor = colors.accent
+                )
+            )
+        }
+        item {
+            Box {
+                FilterChip(
+                    selected = !selectedArtistName.isNullOrBlank(),
+                    onClick = {
+                        if (!selectedArtistName.isNullOrBlank()) {
+                            onSelectArtist(null)
+                        } else if (availableArtists.isNotEmpty()) {
+                            artistMenuExpanded = true
+                        }
+                    },
+                    label = { Text(selectedArtistName ?: "Artist", fontSize = 12.sp) },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Default.Person,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = colors.accent.copy(alpha = 0.2f),
+                        selectedLabelColor = colors.accent,
+                        selectedLeadingIconColor = colors.accent
+                    )
+                )
+                DropdownMenu(
+                    expanded = artistMenuExpanded,
+                    onDismissRequest = { artistMenuExpanded = false }
+                ) {
+                    availableArtists.take(15).forEach { artist ->
+                        DropdownMenuItem(
+                            text = { Text(artist.name) },
+                            onClick = {
+                                artistMenuExpanded = false
+                                onSelectArtist(artist.name)
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RecentSearchHistoryStrip(
+    recentSearches: List<String>,
+    onSelectQuery: (String) -> Unit,
+    onClearHistory: () -> Unit,
+    colors: SangitaColors
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 4.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.Default.History,
+                    contentDescription = null,
+                    tint = colors.textMuted,
+                    modifier = Modifier.size(15.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "Recent Searches",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.textSecondary,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+            TextButton(
+                onClick = onClearHistory,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+            ) {
+                Text(
+                    text = "Clear",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.accent
+                )
+            }
+        }
+        LazyRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            items(recentSearches, key = { "recent_$it" }) { query ->
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(colors.elevated)
+                        .border(1.dp, colors.border, RoundedCornerShape(14.dp))
+                        .clickable { onSelectQuery(query) }
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = query,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LyricsMatchItem(
+    match: LyricsSearchMatch,
+    onClick: () -> Unit,
+    colors: SangitaColors,
+    modifier: Modifier = Modifier
+) {
+    val timeText = remember(match.startMs) {
+        val totalSec = (match.startMs / 1000L).coerceAtLeast(0L)
+        val mins = totalSec / 60L
+        val secs = totalSec % 60L
+        "%d:%02d".format(mins, secs)
+    }
+
+    Card(
+        modifier = modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = 56.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(
+                role = Role.Button,
+                onClickLabel = "Play ${match.title} from lyric match",
+                onClick = onClick
+            ),
+        shape = RoundedCornerShape(12.dp),
+        colors = CardDefaults.cardColors(containerColor = colors.card),
+        border = androidx.compose.foundation.BorderStroke(1.dp, colors.border)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(colors.elevated),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Lyrics,
+                    contentDescription = null,
+                    tint = colors.accent,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+            Spacer(modifier = Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "\"${match.snippet}\"",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.textPrimary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    fontSize = 13.sp
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = "${match.title} • ${match.artist}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    fontSize = 12.sp
+                )
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(colors.elevated)
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+            ) {
+                Text(
+                    text = timeText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.accent,
+                    fontWeight = FontWeight.Bold
                 )
             }
         }

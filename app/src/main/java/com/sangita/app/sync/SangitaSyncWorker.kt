@@ -21,7 +21,9 @@ import com.sangita.app.data.remote.dto.ClonePlaylistRequest
 import com.sangita.app.data.remote.dto.CreatePlaylistRequest
 import com.sangita.app.data.remote.dto.PlaylistTrackActionRequest
 import com.sangita.app.data.remote.dto.RecordDataUsageRequest
+import com.sangita.app.data.remote.dto.SearchClickRequest
 import com.sangita.app.data.remote.dto.SetFavoriteRequest
+import com.sangita.app.data.remote.dto.StatsBatchRequest
 import com.sangita.app.data.remote.dto.StatsPingRequest
 import com.sangita.app.data.remote.dto.UpdatePlaylistRequest
 import com.sangita.app.domain.model.PlaylistSyncState
@@ -60,11 +62,12 @@ class SangitaSyncWorker(
         val musicRepo = app.container.musicRepository
 
         return try {
-            // 1. Flush pending outbox actions
+            // 1. Flush pending outbox actions & telemetry batches
             syncRepo.syncPendingActions().getOrThrow()
 
-            // 2. Fetch remote library updates
+            // 2. Fetch remote library & delta catalog updates
             musicRepo.refreshPlaylists().getOrThrow()
+            runCatching { musicRepo.refreshCatalogTracks() }
 
             Result.success()
         } catch (e: CancellationException) {
@@ -770,6 +773,43 @@ class SangitaSyncWorker(
                         else {
                             val isPermanent = response.code() in 400..499 && response.code() != 408 && response.code() != 429
                             ActionExecutionResult.Failure(isPermanent = isPermanent, message = response.errorBody()?.string() ?: "HTTP ${response.code()}")
+                        }
+                    }
+                    SyncActionType.SEARCH_EVENT -> {
+                        val req = try {
+                            SyncPayloadSerialization.decodeSearchEvent(action.payloadJson)
+                        } catch (e: Exception) {
+                            return ActionExecutionResult.Failure(isPermanent = true, message = "Corrupt SEARCH_EVENT: ${e.message}")
+                        }
+                        val batchResp = apiService.postStatsBatch(StatsBatchRequest(searchEvents = listOf(req)))
+                        when {
+                            batchResp.isSuccessful -> ActionExecutionResult.Success
+                            batchResp.code() == 404 -> {
+                                // Legacy server without /api/stats/batch: try /api/v2/search/click if clicked, otherwise drop cleanly
+                                if (!req.clickedType.isNullOrBlank() && !req.clickedId.isNullOrBlank()) {
+                                    val clickResp = apiService.reportSearchClickV2(
+                                        SearchClickRequest(
+                                            query = req.query,
+                                            clickedType = req.clickedType,
+                                            clickedId = req.clickedId,
+                                            resultCount = req.resultCount,
+                                            clientApp = req.clientApp
+                                        )
+                                    )
+                                    if (clickResp.isSuccessful || clickResp.code() == 404) {
+                                        ActionExecutionResult.Success
+                                    } else {
+                                        val isPermanent = clickResp.code() in 400..499 && clickResp.code() != 408 && clickResp.code() != 429
+                                        ActionExecutionResult.Failure(isPermanent = isPermanent, message = "HTTP ${clickResp.code()}")
+                                    }
+                                } else {
+                                    ActionExecutionResult.Success
+                                }
+                            }
+                            else -> {
+                                val isPermanent = batchResp.code() in 400..499 && batchResp.code() != 408 && batchResp.code() != 429
+                                ActionExecutionResult.Failure(isPermanent = isPermanent, message = batchResp.errorBody()?.string() ?: "HTTP ${batchResp.code()}")
+                            }
                         }
                     }
                 }

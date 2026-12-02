@@ -74,7 +74,8 @@ data class StatsPingRequest(
     @SerialName("device_type") val deviceType: String = "mobile",
     val browser: String = "Sangita Android Native",
     val os: String = "Android",
-    @SerialName("duration_sec") val durationSec: Int
+    @SerialName("duration_sec") val durationSec: Int,
+    @SerialName("client_app") val clientApp: String = "android"
 )
 
 @Serializable

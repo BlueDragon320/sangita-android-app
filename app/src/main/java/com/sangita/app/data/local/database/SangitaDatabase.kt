@@ -14,8 +14,10 @@ import com.sangita.app.data.local.dao.PlaylistDao
 import com.sangita.app.data.local.dao.SyncQueueDao
 import com.sangita.app.data.local.dao.TrackDao
 import com.sangita.app.data.local.entity.CatalogTrackEntity
+import com.sangita.app.data.local.entity.CatalogTrackFtsEntity
 import com.sangita.app.data.local.entity.FavoriteEntity
 import com.sangita.app.data.local.entity.LyricsCacheEntity
+import com.sangita.app.data.local.entity.LyricsFtsEntity
 import com.sangita.app.data.local.entity.PlaybackEventEntity
 import com.sangita.app.data.local.entity.PlaylistEntity
 import com.sangita.app.data.local.entity.PlaylistTrackCrossRef
@@ -26,14 +28,16 @@ import com.sangita.app.data.local.entity.TrackEntity
     entities = [
         TrackEntity::class,
         CatalogTrackEntity::class,
+        CatalogTrackFtsEntity::class,
         PlaylistEntity::class,
         PlaylistTrackCrossRef::class,
         FavoriteEntity::class,
         SyncQueueEntity::class,
         PlaybackEventEntity::class,
-        LyricsCacheEntity::class
+        LyricsCacheEntity::class,
+        LyricsFtsEntity::class
     ],
-    version = 6,
+    version = 7,
     exportSchema = true
 )
 @TypeConverters(SangitaTypeConverters::class)
@@ -182,6 +186,36 @@ abstract class SangitaDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // 1. Extend playback_events with rich telemetry columns
+                db.execSQL("ALTER TABLE playback_events ADD COLUMN completion_pct REAL NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE playback_events ADD COLUMN skipped INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE playback_events ADD COLUMN seek_count INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE playback_events ADD COLUMN source_context TEXT NOT NULL DEFAULT 'home'")
+                db.execSQL("ALTER TABLE playback_events ADD COLUMN client_app TEXT NOT NULL DEFAULT 'android'")
+
+                // 2. Create catalog_tracks_fts virtual table + Room content triggers + backfill
+                db.execSQL("CREATE VIRTUAL TABLE IF NOT EXISTS `catalog_tracks_fts` USING FTS4(`title` TEXT NOT NULL, `artist` TEXT NOT NULL, `album` TEXT NOT NULL, `source_playlist` TEXT NOT NULL, content=`catalog_tracks`)")
+                db.execSQL("CREATE TRIGGER IF NOT EXISTS `room_fts_content_sync_catalog_tracks_fts_BEFORE_UPDATE` BEFORE UPDATE ON `catalog_tracks` BEGIN DELETE FROM `catalog_tracks_fts` WHERE `docid`=OLD.`rowid`; END")
+                db.execSQL("CREATE TRIGGER IF NOT EXISTS `room_fts_content_sync_catalog_tracks_fts_BEFORE_DELETE` BEFORE DELETE ON `catalog_tracks` BEGIN DELETE FROM `catalog_tracks_fts` WHERE `docid`=OLD.`rowid`; END")
+                db.execSQL("CREATE TRIGGER IF NOT EXISTS `room_fts_content_sync_catalog_tracks_fts_AFTER_UPDATE` AFTER UPDATE ON `catalog_tracks` BEGIN INSERT INTO `catalog_tracks_fts`(`docid`, `title`, `artist`, `album`, `source_playlist`) VALUES (NEW.`rowid`, NEW.`title`, NEW.`artist`, NEW.`album`, NEW.`source_playlist`); END")
+                db.execSQL("CREATE TRIGGER IF NOT EXISTS `room_fts_content_sync_catalog_tracks_fts_AFTER_INSERT` AFTER INSERT ON `catalog_tracks` BEGIN INSERT INTO `catalog_tracks_fts`(`docid`, `title`, `artist`, `album`, `source_playlist`) VALUES (NEW.`rowid`, NEW.`title`, NEW.`artist`, NEW.`album`, NEW.`source_playlist`); END")
+                db.execSQL("INSERT INTO `catalog_tracks_fts`(`docid`, `title`, `artist`, `album`, `source_playlist`) SELECT `rowid`, `title`, `artist`, `album`, `source_playlist` FROM `catalog_tracks`")
+
+                // 3. Create lyrics_fts virtual table + backfill from lyrics_cache
+                db.execSQL("CREATE VIRTUAL TABLE IF NOT EXISTS `lyrics_fts` USING FTS4(`track_id` TEXT NOT NULL, `title` TEXT NOT NULL, `artist` TEXT NOT NULL, `lyrics_plain` TEXT NOT NULL)")
+                db.execSQL("""
+                    INSERT INTO `lyrics_fts`(`track_id`, `title`, `artist`, `lyrics_plain`)
+                    SELECT lc.`track_id`, COALESCE(MAX(ct.`title`), ''), COALESCE(MAX(ct.`artist`), ''), lc.`raw_lrc`
+                    FROM `lyrics_cache` lc
+                    LEFT JOIN `catalog_tracks` ct ON ct.`track_id` = lc.`track_id`
+                    WHERE lc.`has_lyrics` = 1
+                    GROUP BY lc.`track_id`
+                """.trimIndent())
+            }
+        }
+
         @Volatile
         private var INSTANCE: SangitaDatabase? = null
 
@@ -192,7 +226,7 @@ abstract class SangitaDatabase : RoomDatabase() {
                     SangitaDatabase::class.java,
                     "sangita.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
                     .build()
                 INSTANCE = instance
                 instance

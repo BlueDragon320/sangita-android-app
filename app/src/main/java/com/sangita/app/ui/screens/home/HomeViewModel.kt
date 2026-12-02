@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.sangita.app.data.local.preferences.UserPreferences
 import com.sangita.app.data.remote.api.NetworkClient
+import com.sangita.app.data.remote.dto.AdminSystemResponseDto
 import com.sangita.app.data.remote.dto.UserStatsResponse
 import com.sangita.app.domain.model.Playlist
 import com.sangita.app.domain.model.Track
@@ -28,6 +29,8 @@ data class HomeUiState(
     val username: String = "",
     val connectedDomain: String = "",
     val stats: UserStatsResponse? = null,
+    val adminSystem: AdminSystemResponseDto? = null,
+    val isAdmin: Boolean = false,
     val isLoading: Boolean = false,
     val isSyncing: Boolean = false,
     val syncError: String? = null,
@@ -53,6 +56,7 @@ class HomeViewModel(
         HomeUiState(
             username = userPreferences.getUsername() ?: "Listener",
             connectedDomain = userPreferences.getServerUrl(),
+            isAdmin = userPreferences.getRole().equals("admin", ignoreCase = true),
             currentTheme = userPreferences.getTheme()
         )
     )
@@ -158,12 +162,33 @@ class HomeViewModel(
             _uiState.update { it.copy(isLoading = true) }
             try {
                 val api = networkClient.createApiService()
-                val resp = api.getUserStats()
-                if (resp.isSuccessful && resp.body() != null) {
-                    val stats = resp.body()
+                val meResp = api.getMeStats()
+                val statsResp = if (meResp.code() == 404) {
+                    api.getUserStats()
+                } else {
+                    meResp
+                }
+                val isAdminRole = userPreferences.getRole().equals("admin", ignoreCase = true)
+                val adminSys = if (isAdminRole) {
+                    try {
+                        val sysResp = api.getAdminSystem()
+                        if (sysResp.isSuccessful) sysResp.body() else null
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        null
+                    }
+                } else {
+                    null
+                }
+
+                if (statsResp.isSuccessful && statsResp.body() != null) {
+                    val stats = statsResp.body()
                     _uiState.update {
                         it.copy(
                             stats = stats,
+                            adminSystem = adminSys,
+                            isAdmin = isAdminRole,
                             isLoading = false
                         )
                     }
@@ -171,7 +196,13 @@ class HomeViewModel(
                         _dataUsageToday.value = stats.dataConsumedToday.formatted
                     }
                 } else {
-                    _uiState.update { it.copy(isLoading = false) }
+                    _uiState.update {
+                        it.copy(
+                            adminSystem = adminSys,
+                            isAdmin = isAdminRole,
+                            isLoading = false
+                        )
+                    }
                 }
 
                 try {

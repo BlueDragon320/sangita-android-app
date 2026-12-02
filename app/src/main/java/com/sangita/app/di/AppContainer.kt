@@ -50,7 +50,8 @@ class AppContainer(val context: Context) {
             syncQueueDao = database.syncQueueDao(),
             localStorageManager = localStorageManager,
             userPreferences = userPreferences,
-            networkClient = networkClient
+            networkClient = networkClient,
+            lyricsDao = database.lyricsDao()
         )
     }
 

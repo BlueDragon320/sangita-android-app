@@ -24,6 +24,17 @@ interface TrackDao {
     @Query("DELETE FROM catalog_tracks WHERE account_key = :accountKey")
     suspend fun clearCatalogTracksForAccount(accountKey: String)
 
+    @Query("DELETE FROM catalog_tracks WHERE account_key = :accountKey AND track_id IN (:trackIds)")
+    suspend fun deleteCatalogTracksByIds(accountKey: String, trackIds: List<String>)
+
+    @Query("""
+        SELECT ct.* FROM catalog_tracks ct
+        INNER JOIN catalog_tracks_fts fts ON ct.rowid = fts.docid
+        WHERE ct.account_key = :accountKey
+          AND catalog_tracks_fts MATCH :ftsQuery
+    """)
+    suspend fun searchCatalogTracksFts(accountKey: String, ftsQuery: String): List<CatalogTrackEntity>
+
     @Query("SELECT * FROM tracks WHERE playlist_name = :playlist ORDER BY title ASC")
     fun observeTracksByPlaylist(playlist: String): Flow<List<TrackEntity>>
 

@@ -62,6 +62,14 @@ class PlaybackController(
     private var progressPollJob: Job? = null
     private var currentTrackPlayStartTime: Long = 0L
     private var lastReportTime: Long = 0L
+    private var currentTrackSeekCount: Int = 0
+    private var currentTrackSourceContext: String = SOURCE_HOME
+    private var pendingSourceContext: String? = null
+    private var currentTrackReported: Boolean = false
+
+    fun setSourceContext(sourceContext: String) {
+        pendingSourceContext = sourceContext
+    }
 
     init {
         initializeController()
@@ -186,7 +194,13 @@ class PlaybackController(
                             activeDeviceName = null
                         )
                     }
-                    playTrack(resolvedTrack, listOf(resolvedTrack), forceLocal = true, startPositionMs = state.positionMs)
+                    playTrack(
+                        resolvedTrack,
+                        listOf(resolvedTrack),
+                        forceLocal = true,
+                        startPositionMs = state.positionMs,
+                        sourceContext = if (state.isTransferHandoff) SOURCE_SYNC_HANDOFF else currentTrackSourceContext
+                    )
                     mediaController?.let { p ->
                         p.playWhenReady = state.isPlaying
                         if (state.isPlaying) {
@@ -477,10 +491,23 @@ class PlaybackController(
         track: Track,
         queue: List<Track> = listOf(track),
         forceLocal: Boolean = false,
-        startPositionMs: Long = 0L
+        startPositionMs: Long = 0L,
+        sourceContext: String? = null
     ) {
+        val resolvedContext = sourceContext ?: pendingSourceContext ?: SOURCE_HOME
+        pendingSourceContext = null
+
+        val previousTrack = _playbackState.value.currentTrack
+        if (previousTrack != null && previousTrack.id != track.id && !currentTrackReported && currentTrackPlayStartTime > 0L) {
+            recordPlayEvent(isComplete = false)
+        }
+
         _currentQueue.value = queue
         val trackDurationMs = ((track.durationSeconds ?: 0.0) * 1000).toLong()
+        currentTrackSeekCount = 0
+        currentTrackSourceContext = resolvedContext
+        currentTrackReported = false
+        currentTrackPlayStartTime = System.currentTimeMillis()
 
         val localAudio = localStorageManager.getExistingAudioFile(track.id, track.localFilePath)
         val hasLocalAudio = localAudio != null
@@ -681,6 +708,7 @@ class PlaybackController(
     }
 
     fun seekTo(positionMs: Long) {
+        currentTrackSeekCount++
         val isSyncConnected = deviceSyncManager.isConnected.value
         val sState = deviceSyncManager.remotePlaybackState.value
         val currentActiveId = sState?.activeDeviceId ?: deviceSyncManager.activeDeviceId.value
@@ -833,11 +861,18 @@ class PlaybackController(
     }
 
     fun resetPlayback() {
+        val current = _playbackState.value.currentTrack
+        if (current != null && !currentTrackReported && currentTrackPlayStartTime > 0L) {
+            recordPlayEvent(isComplete = false)
+        }
         stopProgressPolling()
         mediaController?.stop()
         mediaController?.clearMediaItems()
         _playbackState.value = PlaybackState()
         _currentQueue.value = emptyList()
+        currentTrackPlayStartTime = 0L
+        currentTrackSeekCount = 0
+        currentTrackReported = false
     }
 
     fun stop() {
@@ -917,19 +952,31 @@ class PlaybackController(
     private val dateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
 
     private fun recordPlayEvent(isComplete: Boolean) {
-        val track = _playbackState.value.currentTrack ?: return
-        val elapsedSec = ((System.currentTimeMillis() - currentTrackPlayStartTime) / 1000).toInt()
-        if (elapsedSec < 10) return
+        val state = _playbackState.value
+        val track = state.currentTrack ?: return
+        if (currentTrackReported) return
 
-        val formattedDate = synchronized(dateFormat) { dateFormat.format(Date()) }
-        val event = PlaybackEventEntity(
-            trackId = track.id,
-            playlist = track.playlist,
-            durationSec = elapsedSec,
+        val elapsedSec = if (currentTrackPlayStartTime > 0L) {
+            ((System.currentTimeMillis() - currentTrackPlayStartTime) / 1000L).toInt().coerceAtLeast(0)
+        } else 0
+
+        val playerPosMs = mediaController?.currentPosition?.coerceAtLeast(0L) ?: state.currentPositionMs
+        val playerDurMs = mediaController?.duration?.takeIf { it > 0L } ?: state.durationMs
+
+        val event = buildPlaybackEvent(
+            track = track,
+            elapsedSec = elapsedSec,
+            durationMs = playerDurMs,
+            positionMs = playerPosMs,
+            seekCount = currentTrackSeekCount,
+            sourceContext = currentTrackSourceContext,
+            isComplete = isComplete,
             deviceId = userPreferences.getOrCreateDeviceId(),
             deviceName = android.os.Build.MODEL ?: "Android Device",
-            timestamp = formattedDate
-        )
+            timestamp = synchronized(dateFormat) { dateFormat.format(Date()) }
+        ) ?: return
+
+        currentTrackReported = true
         scope.launch(Dispatchers.IO) {
             playbackEventDao.insertEvent(event)
         }
@@ -938,5 +985,61 @@ class PlaybackController(
     companion object {
         private const val PROGRESS_POLL_INTERVAL_MS = 500L
         private const val AUDIO_TRACK_LATENCY_OFFSET_MS = 180L
+        const val SOURCE_HOME = "home"
+        const val SOURCE_SEARCH = "search"
+        const val SOURCE_PLAYLIST = "playlist"
+        const val SOURCE_ARTIST = "artist"
+        const val SOURCE_SYNC_HANDOFF = "sync_handoff"
+
+        /**
+         * Builds an offline [PlaybackEventEntity] capturing completion %, early skip flag,
+         * seek count, and playback source context.
+         */
+        internal fun buildPlaybackEvent(
+            track: Track,
+            elapsedSec: Int,
+            durationMs: Long,
+            positionMs: Long,
+            seekCount: Int,
+            sourceContext: String,
+            isComplete: Boolean,
+            deviceId: String,
+            deviceName: String,
+            timestamp: String
+        ): PlaybackEventEntity? {
+            if (!isComplete && elapsedSec < 3) return null
+            if (isComplete && elapsedSec < 1) return null
+
+            val totalDurationSec = when {
+                durationMs > 0L -> durationMs / 1000.0
+                (track.durationSeconds ?: 0.0) > 0.0 -> track.durationSeconds!!
+                else -> 0.0
+            }
+
+            val completionPct: Float = when {
+                isComplete -> 100f
+                totalDurationSec > 0.0 -> {
+                    val effectivePlayedSec = maxOf(elapsedSec.toDouble(), positionMs / 1000.0)
+                    ((effectivePlayedSec / totalDurationSec) * 100.0).toFloat().coerceIn(0f, 100f)
+                }
+                else -> 0f
+            }
+
+            val skipped = !isComplete && (elapsedSec < 30 || (totalDurationSec > 0.0 && completionPct < 25f))
+
+            return PlaybackEventEntity(
+                trackId = track.id,
+                playlist = track.playlist,
+                durationSec = elapsedSec,
+                deviceId = deviceId,
+                deviceName = deviceName,
+                timestamp = timestamp,
+                completionPct = completionPct,
+                skipped = skipped,
+                seekCount = seekCount,
+                sourceContext = sourceContext,
+                clientApp = "android"
+            )
+        }
     }
 }

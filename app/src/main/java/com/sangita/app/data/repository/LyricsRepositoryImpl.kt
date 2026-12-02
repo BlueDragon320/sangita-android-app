@@ -2,6 +2,7 @@ package com.sangita.app.data.repository
 
 import com.sangita.app.data.local.dao.LyricsDao
 import com.sangita.app.data.local.entity.LyricsCacheEntity
+import com.sangita.app.data.local.entity.LyricsFtsEntity
 import com.sangita.app.data.local.storage.LocalStorageManager
 import com.sangita.app.data.remote.api.NetworkClient
 import com.sangita.app.domain.model.LyricsData
@@ -53,6 +54,15 @@ class LyricsRepositoryImpl(
                             hasLyrics = true
                         )
                     )
+                    val plainLyrics = LrcParser.toPlainText(body.raw)
+                    if (plainLyrics.isNotBlank()) {
+                        lyricsDao.upsertLyricsFts(
+                            LyricsFtsEntity(
+                                trackId = trackId,
+                                lyricsPlain = plainLyrics
+                            )
+                        )
+                    }
                     val parsed = LrcParser.parse(trackId, body.raw)
                     emit(parsed)
                     return@flow

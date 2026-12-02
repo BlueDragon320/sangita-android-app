@@ -6,6 +6,10 @@ import com.sangita.app.data.local.dao.SyncQueueDao
 import com.sangita.app.data.local.entity.SyncQueueEntity
 import com.sangita.app.data.local.preferences.UserPreferences
 import com.sangita.app.data.remote.api.NetworkClient
+import com.sangita.app.data.remote.dto.SearchClickRequest
+import com.sangita.app.data.remote.dto.SearchEventDto
+import com.sangita.app.data.remote.dto.StatsBatchEventDto
+import com.sangita.app.data.remote.dto.StatsBatchRequest
 import com.sangita.app.data.remote.dto.StatsPingRequest
 import com.sangita.app.domain.model.SyncActionType
 import com.sangita.app.domain.repository.SyncRepository
@@ -83,38 +87,117 @@ class SyncRepositoryImpl(
         try {
             val api = networkClient.createApiService()
             val accountKey = userPreferences?.getAccountKey() ?: "default_account"
+            // Flush offline playback telemetry events and queued search events in a single batch
+            val unsyncedEvents = playbackEventDao.getUnsyncedEvents()
+            val pendingSearchActions = syncQueueDao.getPendingActions(accountKey)
+                .filter { it.actionType == SyncActionType.SEARCH_EVENT }
+            val decodedSearchEvents = mutableListOf<Pair<SyncQueueEntity, SearchEventDto>>()
+            for (sa in pendingSearchActions) {
+                try {
+                    decodedSearchEvents.add(sa to SyncPayloadSerialization.decodeSearchEvent(sa.payloadJson))
+                } catch (_: Exception) {
+                    syncQueueDao.markActionFailed(sa.id, "Corrupt SEARCH_EVENT payload", System.currentTimeMillis())
+                }
+            }
+
+            if (unsyncedEvents.isNotEmpty() || decodedSearchEvents.isNotEmpty()) {
+                val batchReq = StatsBatchRequest(
+                    events = unsyncedEvents.map { ev ->
+                        StatsBatchEventDto(
+                            trackId = ev.trackId,
+                            playlist = ev.playlist,
+                            durationSec = ev.durationSec,
+                            deviceId = ev.deviceId,
+                            deviceName = ev.deviceName,
+                            deviceType = ev.deviceType,
+                            browser = ev.browser,
+                            os = ev.os,
+                            timestamp = ev.timestamp,
+                            completionPct = ev.completionPct,
+                            skipped = ev.skipped,
+                            seekCount = ev.seekCount,
+                            sourceContext = ev.sourceContext,
+                            clientApp = ev.clientApp
+                        )
+                    },
+                    searchEvents = decodedSearchEvents.map { it.second }
+                )
+
+                var batchHandled = false
+                var fallbackToLegacyPing = false
+                try {
+                    val batchResp = api.postStatsBatch(batchReq)
+                    if (batchResp.isSuccessful) {
+                        batchHandled = true
+                        if (unsyncedEvents.isNotEmpty()) {
+                            playbackEventDao.markSynced(unsyncedEvents.map { it.id })
+                        }
+                        for ((sa, _) in decodedSearchEvents) {
+                            syncQueueDao.deleteAction(sa.id)
+                        }
+                    } else if (batchResp.code() == 404) {
+                        fallbackToLegacyPing = true
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // Transient network failure; keep unsynced for next retry
+                }
+
+                if (!batchHandled && fallbackToLegacyPing) {
+                    val syncedIds = mutableListOf<Long>()
+                    for (ev in unsyncedEvents) {
+                        try {
+                            val pingResp = api.pingStats(
+                                StatsPingRequest(
+                                    trackId = ev.trackId,
+                                    playlist = ev.playlist,
+                                    deviceId = ev.deviceId,
+                                    deviceName = ev.deviceName,
+                                    deviceType = ev.deviceType,
+                                    browser = ev.browser,
+                                    os = ev.os,
+                                    durationSec = ev.durationSec
+                                )
+                            )
+                            if (pingResp.isSuccessful) {
+                                syncedIds.add(ev.id)
+                            }
+                        } catch (e: CancellationException) { throw e } catch (_: Exception) {}
+                    }
+                    if (syncedIds.isNotEmpty()) {
+                        playbackEventDao.markSynced(syncedIds)
+                    }
+
+                    for ((sa, se) in decodedSearchEvents) {
+                        try {
+                            if (!se.clickedType.isNullOrBlank() && !se.clickedId.isNullOrBlank()) {
+                                val clickResp = api.reportSearchClickV2(
+                                    SearchClickRequest(
+                                        query = se.query,
+                                        clickedType = se.clickedType,
+                                        clickedId = se.clickedId,
+                                        resultCount = se.resultCount,
+                                        clientApp = se.clientApp
+                                    )
+                                )
+                                if (clickResp.isSuccessful || clickResp.code() == 404) {
+                                    syncQueueDao.deleteAction(sa.id)
+                                }
+                            } else {
+                                syncQueueDao.deleteAction(sa.id)
+                            }
+                        } catch (e: CancellationException) { throw e } catch (_: Exception) {}
+                    }
+                }
+            }
+
             val summary = SangitaSyncWorker.executeSyncQueue(
                 apiService = api,
                 playlistDao = playlistDao,
                 syncQueueDao = syncQueueDao,
                 accountKey = accountKey
             )
-
-            // Flush offline playback telemetry events
-            val unsyncedEvents = playbackEventDao.getUnsyncedEvents()
-            val syncedIds = mutableListOf<Long>()
-            for (ev in unsyncedEvents) {
-                try {
-                    val pingResp = api.pingStats(
-                        StatsPingRequest(
-                            trackId = ev.trackId,
-                            playlist = ev.playlist,
-                            deviceId = ev.deviceId,
-                            deviceName = ev.deviceName,
-                            deviceType = ev.deviceType,
-                            browser = ev.browser,
-                            os = ev.os,
-                            durationSec = ev.durationSec
-                        )
-                    )
-                    if (pingResp.isSuccessful) {
-                        syncedIds.add(ev.id)
-                    }
-                } catch (e: CancellationException) { throw e } catch (_: Exception) {}
-            }
-            if (syncedIds.isNotEmpty()) {
-                playbackEventDao.markSynced(syncedIds)
-            }
 
             if (summary.failed > 0 || summary.skipped > 0 || summary.totalRemaining > 0) {
                 Result.failure(

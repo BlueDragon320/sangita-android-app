@@ -21,6 +21,16 @@ data class SecondarySearchFields(
 
 object SearchEngine {
 
+    private val TRANSLITERATION_RULES = listOf(
+        "aa" to "a",
+        "ee" to "i",
+        "oo" to "u",
+        "ph" to "f",
+        "kh" to "k",
+        "gh" to "g",
+        "sh" to "s"
+    )
+
     /**
      * Normalizes search string:
      * 1. NFD Unicode decomposition
@@ -36,6 +46,70 @@ object SearchEngine {
         val nfc = Normalizer.normalize(latinStripped, Normalizer.Form.NFC)
         val punctNormalized = nfc.replace(Regex("[-_.,!?'\"()\\[\\]{}/\\\\:;]"), " ")
         return punctNormalized.replace(Regex("\\s+"), " ").trim().lowercase()
+    }
+
+    /**
+     * Folds common Romanized Indic spelling variants (aa->a, ee->i, oo->u, ph->f, kh->k, gh->g, sh->s).
+     */
+    fun foldTransliteration(normText: String?): String {
+        if (normText.isNullOrBlank()) return ""
+        var folded: String = normText
+        for ((from, to) in TRANSLITERATION_RULES) {
+            folded = folded.replace(from, to)
+        }
+        return folded
+    }
+
+    /**
+     * Formats a user query into a safe SQLite FTS4 prefix MATCH expression.
+     */
+    fun buildFtsQuery(query: String): String {
+        val tokens = tokenizeSearchText(query)
+        if (tokens.isEmpty()) return ""
+        return tokens.mapNotNull { token ->
+            val sanitized = token.replace(Regex("[\"*:()\\-]"), "").trim()
+            if (sanitized.isEmpty()) null else "$sanitized*"
+        }.joinToString(" ")
+    }
+
+    fun maxFuzzyEditDistance(wordLength: Int): Int = when {
+        wordLength >= 7 -> 2
+        wordLength >= 4 -> 1
+        else -> 0
+    }
+
+    /**
+     * Bounded Levenshtein edit distance with early exit when distance exceeds [maxDist].
+     */
+    fun boundedLevenshtein(a: String, b: String, maxDist: Int): Int {
+        if (a == b) return 0
+        if (maxDist <= 0) return maxDist + 1
+        if (abs(a.length - b.length) > maxDist) return maxDist + 1
+        if (a.isEmpty()) return b.length
+        if (b.isEmpty()) return a.length
+
+        var prev = IntArray(b.length + 1) { it }
+        var curr = IntArray(b.length + 1)
+
+        for (i in 1..a.length) {
+            curr[0] = i
+            var rowMin = curr[0]
+            val ca = a[i - 1]
+            for (j in 1..b.length) {
+                val cost = if (ca == b[j - 1]) 0 else 1
+                val insertCost = curr[j - 1] + 1
+                val deleteCost = prev[j] + 1
+                val replaceCost = prev[j - 1] + cost
+                val cell = minOf(insertCost, deleteCost, replaceCost)
+                curr[j] = cell
+                if (cell < rowMin) rowMin = cell
+            }
+            if (rowMin > maxDist) return maxDist + 1
+            val tmp = prev
+            prev = curr
+            curr = tmp
+        }
+        return prev[b.length]
     }
 
     fun tokenizeNormalizedText(norm: String?): List<String> {
@@ -157,7 +231,94 @@ object SearchEngine {
             }
         }
 
+        // Transliteration folding + space-stripped compound fallback
+        val foldedQuery = foldTransliteration(normQuery)
+        val foldedQueryTokens = tokenizeNormalizedText(foldedQuery)
+        val compactQuery = foldedQuery.replace(" ", "")
+
+        if (normPrimary.isNotEmpty() && matchesFoldedField(foldedQuery, foldedQueryTokens, compactQuery, normPrimary)) {
+            return SearchRank(tier = 4, matchLength = normPrimary.length)
+        }
+        if (normArtist.isNotEmpty() && matchesFoldedField(foldedQuery, foldedQueryTokens, compactQuery, normArtist)) {
+            return SearchRank(tier = 5, matchLength = normArtist.length)
+        }
+        for (normField in otherNormalizedFields) {
+            if (normField.isNotEmpty() && matchesFoldedField(foldedQuery, foldedQueryTokens, compactQuery, normField)) {
+                return SearchRank(tier = 6, matchLength = normField.length)
+            }
+        }
+
+        // Bounded Levenshtein fuzzy fallback (queries >= 4 chars)
+        if (normQuery.length >= 4 && queryTokens.any { it.length >= 4 }) {
+            if (normPrimary.isNotEmpty() && matchesFuzzyTokens(foldedQueryTokens, primaryTokens, normPrimary)) {
+                return SearchRank(tier = 7, matchLength = normPrimary.length)
+            }
+            if (normArtist.isNotEmpty() && matchesFuzzyTokens(foldedQueryTokens, artistTokens, normArtist)) {
+                return SearchRank(tier = 7, matchLength = normArtist.length)
+            }
+            val combinedTokens = primaryTokens + artistTokens
+            if (combinedTokens.isNotEmpty() && matchesFuzzyTokens(foldedQueryTokens, combinedTokens, "")) {
+                return SearchRank(tier = 7, matchLength = normPrimary.length)
+            }
+        }
+
         return null
+    }
+
+    private fun matchesFoldedField(
+        foldedQuery: String,
+        foldedQueryTokens: List<String>,
+        compactQuery: String,
+        normField: String
+    ): Boolean {
+        val foldedField = foldTransliteration(normField)
+        val foldedFieldTokens = tokenizeNormalizedText(foldedField)
+        val compactField = foldedField.replace(" ", "")
+
+        if (foldedField == foldedQuery || (compactQuery.length >= 3 && compactField == compactQuery)) {
+            return true
+        }
+        if (foldedField.startsWith(foldedQuery) || foldedFieldTokens.any { it.startsWith(foldedQuery) }) {
+            return true
+        }
+        if (compactQuery.length >= 4 && (compactField.startsWith(compactQuery) || compactField.contains(compactQuery))) {
+            return true
+        }
+        if (foldedQueryTokens.size > 1 && foldedFieldTokens.size >= foldedQueryTokens.size) {
+            if (matchOrderedTokens(foldedQueryTokens, foldedFieldTokens)) {
+                return true
+            }
+        }
+        return foldedField.contains(foldedQuery)
+    }
+
+    private fun matchesFuzzyTokens(
+        foldedQueryTokens: List<String>,
+        targetTokens: List<String>,
+        normField: String
+    ): Boolean {
+        if (foldedQueryTokens.isEmpty() || targetTokens.isEmpty()) return false
+        val foldedTargetTokens = targetTokens.map { foldTransliteration(it) }
+
+        if (foldedQueryTokens.size == 1 && normField.isNotEmpty()) {
+            val fq = foldedQueryTokens[0]
+            val compactField = foldTransliteration(normField).replace(" ", "")
+            val maxDistWhole = maxFuzzyEditDistance(fq.length)
+            if (maxDistWhole > 0 && boundedLevenshtein(fq, compactField, maxDistWhole) <= maxDistWhole) {
+                return true
+            }
+        }
+
+        return foldedQueryTokens.all { fq ->
+            val maxDist = maxFuzzyEditDistance(fq.length)
+            if (maxDist == 0) {
+                foldedTargetTokens.any { it.startsWith(fq) || it.contains(fq) }
+            } else {
+                foldedTargetTokens.any { ft ->
+                    ft.startsWith(fq) || boundedLevenshtein(fq, ft, maxDist) <= maxDist
+                }
+            }
+        }
     }
 
     /**
